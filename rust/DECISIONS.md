@@ -63,3 +63,31 @@ Context: AirLLM generates through transformers, which applies `generation_config
 different tokens than AirLLM.
 Decision: Aeroxide reads the same config and applies the same processors in the same order. The
 CLI defaults to greedy (`do_sample=False`), as AirLLM's examples do; `--sample` uses the config.
+
+## ADR-010: Fail on what is not implemented, never run it differently
+Status: accepted (2026-12-12)
+Context: an independent review of the port found settings Aeroxide read loosely: RoPE scaling types
+other than llama3, `hidden_act`, per-model sliding-window rules, bias flags, missing or extra layer
+tensors, and generation processors transformers turns on from `generation_config.json`.
+Decision: each is now either implemented as transformers does it (linear and llama3 RoPE; silu,
+gelu, tanh-gelu, relu; Mistral/Qwen2/Qwen3 window rules; attention, qkv and MLP biases; repetition
+penalty, no-repeat n-grams, min length, min new tokens, suppressed tokens, max length) or refused
+with an error naming it (yarn/dynamic/longrope RoPE, beam search, typical-p, bad words, forced
+tokens, ...). A layer file must hold exactly the tensors its architecture uses.
+Consequences: some checkpoints that AirLLM runs are refused until their feature is ported.
+
+## ADR-011: Follow AirLLM where it was loose, not only where it was strict
+Status: accepted (2026-12-12)
+Decision: no `max_seq_len` limit (AirLLM stores it and never reads it); the end-of-sequence token
+comes from `generation_config.json` only (AirLLM uses a blank config when the file is missing,
+so generation then runs to its length limit); the output head is the embedding exactly when the
+config ties them.
+
+## ADR-012: Split behavior where AirLLM's splitter is broken
+Status: proposed, waiting for the user's decision (2026-12-12)
+Context: the review found two inputs where AirLLM writes incomplete layer files: shards numbered
+from 0 (`model-00000-of-...`; its shard cursor starts at 0 and never loads shard 0) and a module
+spread over several files without `-` in their names (only the first is loaded). It also uses the
+`.bin` index when both formats exist, and raises on a broken symlink in `check_space`.
+Decision (proposed): Aeroxide writes every module complete in these cases instead of reproducing the
+incomplete files, which would only fail later or produce wrong output. Intended differences.

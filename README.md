@@ -13,21 +13,37 @@ runtime, and it produces the same tokens as AirLLM.
 
 | | |
 | --- | --- |
-| Architectures | Llama 2 / 3.x (incl. llama3 RoPE scaling), Mistral, Qwen2 / Qwen2.5, Qwen3 (dense) |
+| Architectures | Llama 2 / 3.x, Mistral, Qwen2 / Qwen2.5, Qwen3 (dense); RoPE default, linear and llama3 scaling; sliding windows |
 | Checkpoints | safetensors, single file or sharded with `model.safetensors.index.json` |
 | Devices | CPU (tested). CUDA builds with `--features cuda` but is **untested** |
-| Generation | greedy and sampling, with the model's `generation_config.json` (repetition penalty, temperature, top-k, top-p) |
-| Not yet | MoE models (Mixtral, DeepSeek, Kimi), ChatGLM / Baichuan / InternLM, 4/8-bit compression, PyTorch `.bin` checkpoints, LoRA training, Apple MLX, chat templates |
+| Generation | greedy and sampling with the model's `generation_config.json`: repetition penalty, no-repeat n-grams, min length, suppressed tokens, temperature, top-k, top-p. Settings Aeroxide does not implement are refused, not ignored |
+| Not yet | MoE models (Mixtral, DeepSeek, Kimi), ChatGLM / Baichuan / InternLM, yarn / dynamic RoPE, beam search, 4/8-bit compression, PyTorch `.bin` checkpoints, LoRA training, Apple MLX, chat templates |
 
 ## Results
 
 Same tokens as AirLLM, and next-token scores within 1e-4 of AirLLM's, on every model and prompt
 below. Measured on an Intel i5-4670 (4 cores, 2013), CPU only, float32 compute, greedy decoding,
-20 new tokens, warm page cache. Reproduce with `bench/parity.py`.
+20 new tokens, fastest of 2 runs, warm page cache. Reproduce with `bench/parity.py`.
 
 | Model | Prompt tokens | Max score diff | AirLLM | Aeroxide | Speed-up | AirLLM peak RSS | Aeroxide peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-RESULTS_TABLE
+| Qwen/Qwen2.5-0.5B-Instruct | 5 | 3.2e-05 | 7.46 s | 1.86 s | **4.0x** | 1247 MiB | 332 MiB |
+| Qwen/Qwen2.5-0.5B-Instruct | 4 | 4.8e-05 | 7.90 s | 1.83 s | **4.3x** | 1247 MiB | 332 MiB |
+| Qwen/Qwen2.5-0.5B-Instruct | 223 | 5.6e-05 | 8.69 s | 3.29 s | **2.6x** | 1247 MiB | 342 MiB |
+| Qwen/Qwen3-0.6B | 5 | 2.6e-05 | 10.18 s | 2.42 s | **4.2x** | 1366 MiB | 397 MiB |
+| Qwen/Qwen3-0.6B | 4 | 1.7e-05 | 10.27 s | 2.50 s | **4.1x** | 1366 MiB | 397 MiB |
+| Qwen/Qwen3-0.6B | 223 | 2.2e-05 | 10.16 s | 4.87 s | **2.1x** | 1367 MiB | 500 MiB |
+| TinyLlama/TinyLlama-1.1B-Chat-v1.0 | 6 | 1.1e-05 | 19.61 s | 3.90 s | **5.0x** | 828 MiB | 153 MiB |
+| TinyLlama/TinyLlama-1.1B-Chat-v1.0 | 8 | 1.4e-05 | 19.64 s | 4.61 s | **4.3x** | 862 MiB | 172 MiB |
+| TinyLlama/TinyLlama-1.1B-Chat-v1.0 | 248 | 9.1e-06 | 20.72 s | 7.30 s | **2.8x** | 878 MiB | 238 MiB |
+| unsloth/Llama-3.2-1B-Instruct | 6 | 1.5e-05 | 19.05 s | 4.10 s | **4.6x** | 2001 MiB | 673 MiB |
+| unsloth/Llama-3.2-1B-Instruct | 5 | 1.6e-05 | 17.69 s | 4.10 s | **4.3x** | 2002 MiB | 672 MiB |
+| unsloth/Llama-3.2-1B-Instruct | 224 | 1.3e-05 | 18.89 s | 7.07 s | **2.7x** | 2002 MiB | 677 MiB |
+
+The same check passes on small random-weight models that reach paths these models do not
+(`bench/make_tiny.py`): Mistral with a 16-token sliding window and GELU, Qwen2 with windows on
+upper layers, Llama with linear RoPE and attention/MLP biases, llama3 RoPE with a tied head, and
+sharded checkpoints.
 
 Peak RSS counts the whole process, including Python, PyTorch and transformers for AirLLM.
 Small models are used because they fit this machine; the layer-streaming design is the same for
@@ -59,7 +75,7 @@ aeroxide generate /models/Llama-3.1-8B --split-dir /fast-disk/llama -p "Once upo
 | `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--seed` | override the model's generation config |
 | `--resident-mib N` | keep up to N MiB of layers mapped between tokens: much faster when RAM allows |
 | `--no-prefetch` | load each layer only when it runs |
-| `--max-seq-len N` | prompt plus output limit (default 512, like AirLLM) |
+| `-n N` | new tokens (default: the model's generation config, else 20 tokens counting the prompt, like transformers) |
 | `--json` | print tokens, text and timings as JSON |
 
 As a library:
@@ -69,7 +85,7 @@ use aeroxide::{Aeroxide, GenerateOptions, Options};
 
 let mut model = Aeroxide::from_pretrained("Qwen/Qwen2.5-0.5B-Instruct", Options::default())?;
 let ids = model.encode("The capital of France is")?;
-let out = model.generate(&ids, &GenerateOptions { max_new_tokens: 20, ..Default::default() }, |_| {})?;
+let out = model.generate(&ids, &GenerateOptions { max_new_tokens: Some(20), ..Default::default() }, |_| {})?;
 println!("{}", model.decode(&out)?);
 ```
 
