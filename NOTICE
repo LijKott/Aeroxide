@@ -7,4 +7,4 @@ Copyright Gavin Li and the AirLLM contributors, licensed under the Apache Licens
 The directory `airllm/` holds an unmodified copy of AirLLM's Python package
 (upstream commit 71011446116a358487192a114f76acac65320a10), kept as the reference
 implementation that Aeroxide's behavior is checked against. `tests_reference/`
-holds AirLLM's own tests from the same commit.
+holds AirLLM's own tests from the same commit (its example notebooks are left out).
