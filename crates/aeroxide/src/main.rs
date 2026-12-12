@@ -44,8 +44,16 @@ enum Command {
         #[command(flatten)]
         model: ModelArgs,
         /// The prompt, used as is (no chat template).
-        #[arg(short, long)]
+        #[arg(
+            short,
+            long,
+            required_unless_present = "prompt_ids",
+            default_value = ""
+        )]
         prompt: String,
+        /// The prompt as comma-separated token ids, for checkpoints without a tokenizer.json.
+        #[arg(long, value_delimiter = ',')]
+        prompt_ids: Option<Vec<u32>>,
         /// Default: the model's generation config (max_length 20 counting the prompt when it
         /// sets neither).
         #[arg(short = 'n', long)]
@@ -76,8 +84,17 @@ enum Command {
     Logits {
         #[command(flatten)]
         model: ModelArgs,
-        #[arg(short, long)]
+        /// The prompt, used as is (no chat template).
+        #[arg(
+            short,
+            long,
+            required_unless_present = "prompt_ids",
+            default_value = ""
+        )]
         prompt: String,
+        /// The prompt as comma-separated token ids, for checkpoints without a tokenizer.json.
+        #[arg(long, value_delimiter = ',')]
+        prompt_ids: Option<Vec<u32>>,
     },
 }
 
@@ -127,6 +144,7 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
         Command::Generate {
             model,
             prompt,
+            prompt_ids,
             max_new_tokens,
             sample,
             temperature,
@@ -138,7 +156,10 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             json,
         } => {
             let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
-            let ids = m.encode(&prompt)?;
+            let ids = match &prompt_ids {
+                Some(ids) => ids.clone(),
+                None => m.encode(&prompt)?,
+            };
             let opts = GenerateOptions {
                 max_new_tokens,
                 do_sample: Some(sample),
@@ -154,7 +175,8 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             let mut all = Vec::new();
             let mut stdout = std::io::stdout();
             let tokenizer = m.tokenizer.clone();
-            if !json {
+            let no_tokenizer = m.tokenizer.is_none();
+            if !json && !no_tokenizer {
                 print!("{prompt}");
             }
             let out = m.generate(&ids, &opts, |tok| {
@@ -176,7 +198,11 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
                 }
             });
             let out = out?;
-            let text = m.decode(&out)?;
+            let text = if no_tokenizer {
+                format!("{out:?}")
+            } else {
+                m.decode(&out)?
+            };
             if json {
                 let total = t.elapsed().as_secs_f64();
                 let p = &m.profile;
@@ -222,9 +248,16 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
                 );
             }
         }
-        Command::Logits { model, prompt } => {
+        Command::Logits {
+            model,
+            prompt,
+            prompt_ids,
+        } => {
             let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
-            let ids = m.encode(&prompt)?;
+            let ids = match &prompt_ids {
+                Some(ids) => ids.clone(),
+                None => m.encode(&prompt)?,
+            };
             let logits = m.forward_last(&ids)?;
             let last: Vec<f32> = logits.get(0)?.to_vec1()?;
             let mut scores = last.clone();

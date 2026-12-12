@@ -123,3 +123,18 @@ layers, gated MLA, latent MoE, a `situ` activation, attention residuals and MXFP
 2,600 lines of remote code that requires CUDA and flash-attn even to run.
 Decision: Aeroxide refuses it with a message saying so, rather than ship a port nothing here can
 check. Kimi K2 (the DeepSeek-V3 architecture) is supported.
+
+## ADR-017: Families with their own model code are checked through the built-in they equal
+Status: accepted (2026-12-12)
+Context: ChatGLM 2/3 (and the original GLM-4-9B), InternLM 1/2 and Baichuan 1/2 ship their own
+modeling code (`trust_remote_code`). Running that downloaded code was not allowed here.
+Decision: Aeroxide maps each family's names and fused layouts onto the architecture transformers
+has built in (ChatGLM -> `glm`, InternLM -> Llama with biases and dynamic NTK, InternLM2 -> Llama
+with a grouped `wqkv`, Baichuan -> Llama with `W_pack`, Baichuan 2's normalized head), following
+their published modeling files read as text. `bench/make_families.py` writes each family's layout
+next to the built-in model with the same weights; parity runs AirLLM on the built-in one.
+Baichuan 13B (ALiBi) has no built-in equal: it is checked against `bench/ref_alibi.py`, a short
+re-implementation of its published attention, which is weaker evidence. Variants of Baichuan are
+told apart by reading `modeling_baichuan.py` as text (`_gen_alibi_mask`, `class NormHead`).
+Consequences: nothing here ran the labs' own code; if it differs from what it publishes, these
+checks would not see it.

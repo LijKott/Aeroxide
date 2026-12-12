@@ -83,6 +83,8 @@ pub struct Aeroxide {
     resident: HashMap<String, std::sync::Arc<Weights>>,
     resident_used: usize,
     head_file: String,
+    /// Row norms of the head, computed once (`NormHead`).
+    head_norms: Option<Tensor>,
 }
 
 fn st_dtype(d: safetensors::Dtype) -> Result<DType> {
@@ -193,7 +195,7 @@ impl Aeroxide {
     pub fn from_pretrained(model: &str, opts: Options) -> Result<Self> {
         let model_path = split::resolve_checkpoint(model)?;
         let config = Config::from_file(&model_path.join("config.json"))?;
-        let names = split::layer_names_for(&model_path);
+        let names = config.module_names.clone();
         let report = split::split_and_save_layers(
             &model_path,
             opts.layer_shards_saving_path.as_deref(),
@@ -240,6 +242,7 @@ impl Aeroxide {
             resident: HashMap::new(),
             resident_used: 0,
             head_file,
+            head_norms: None,
             config,
         })
     }
@@ -372,10 +375,24 @@ impl Aeroxide {
                             .as_ref()
                             .ok_or_else(|| Error::Value("no hidden state".into()))?;
                         let t = h.dim(1)?;
-                        if last_only && t > 1 {
+                        let logits = if last_only && t > 1 {
                             model::lm_head(&w, &h.narrow(1, t - 1, 1)?)?
                         } else {
                             model::lm_head(&w, h)?
+                        };
+                        if self.config.norm_head {
+                            if self.head_norms.is_none() {
+                                let n = model::head_row_norms(&w)?;
+                                let len = n.len();
+                                self.head_norms = Some(Tensor::from_vec(n, len, logits.device())?);
+                            }
+                            let norms = self
+                                .head_norms
+                                .as_ref()
+                                .ok_or_else(|| Error::Value("no head norms".into()))?;
+                            logits.broadcast_div(&norms.to_dtype(logits.dtype())?)?
+                        } else {
+                            logits
                         }
                     }
                 };
@@ -399,9 +416,13 @@ impl Aeroxide {
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let tok = self.tokenizer.as_ref().ok_or_else(|| {
+            let dir = self.model_path.display();
             Error::Tokenizer(format!(
-                "no tokenizer.json in {}",
-                self.model_path.display()
+                "no tokenizer.json in {dir}. Pass the prompt as ids with --prompt-ids, or write a \
+                 tokenizer.json once with transformers: `python -c \"from transformers import \
+                 AutoTokenizer as T; T.from_pretrained('{dir}').save_pretrained('{dir}')\"` \
+                 (checkpoints whose tokenizer is remote code need trust_remote_code=True, which runs \
+                 that code)"
             ))
         })?;
         Ok(tok

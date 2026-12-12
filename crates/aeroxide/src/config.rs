@@ -20,6 +20,11 @@ pub enum RopeScaling {
         high_freq_factor: f64,
         original_max_position_embeddings: f64,
     },
+    /// Dynamic NTK: past `max_position_embeddings`, the base grows with the sequence length.
+    Dynamic {
+        factor: f64,
+        max_position_embeddings: f64,
+    },
     Yarn {
         factor: f64,
         attention_factor: f64,
@@ -30,6 +35,63 @@ pub enum RopeScaling {
         /// `mscale_all_dim`, which MLA models also fold into the softmax scale.
         mscale_all_dim: f64,
     },
+}
+
+/// How the query, key and value projections are stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Qkv {
+    /// Three matrices, `{base}.weight` each.
+    Separate { q: String, k: String, v: String },
+    /// One matrix whose rows are all of q, then k, then v (ChatGLM, Baichuan).
+    Fused(String),
+    /// One matrix grouped by key/value head: per group, its query heads, then its key head, then
+    /// its value head (InternLM2's `wqkv`).
+    Grouped(String),
+}
+
+/// How the gated MLP is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MlpNames {
+    Separate {
+        gate: String,
+        up: String,
+        down: String,
+    },
+    /// One matrix with the gate rows, then the up rows (GLM `gate_up_proj`, ChatGLM `dense_h_to_4h`).
+    FusedGateUp { gate_up: String, down: String },
+}
+
+/// Tensor names inside a decoder layer, without `.weight` / `.bias`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub input_norm: String,
+    pub post_attention_norm: String,
+    pub qkv: Qkv,
+    pub o: String,
+    pub mlp: MlpNames,
+    /// GLM-4's extra norms after attention and after the MLP.
+    pub sandwich: Option<(String, String)>,
+}
+
+impl Layout {
+    fn llama() -> Self {
+        Self {
+            input_norm: "input_layernorm".into(),
+            post_attention_norm: "post_attention_layernorm".into(),
+            qkv: Qkv::Separate {
+                q: "self_attn.q_proj".into(),
+                k: "self_attn.k_proj".into(),
+                v: "self_attn.v_proj".into(),
+            },
+            o: "self_attn.o_proj".into(),
+            mlp: MlpNames::Separate {
+                gate: "mlp.gate_proj".into(),
+                up: "mlp.up_proj".into(),
+                down: "mlp.down_proj".into(),
+            },
+            sandwich: None,
+        }
+    }
 }
 
 /// `yarn_get_mscale`: `0.1 * mscale * ln(scale) + 1` above a scale of 1.
@@ -121,6 +183,16 @@ pub enum Activation {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub model_type: String,
+    /// Module names of the checkpoint (embedding, layers, final norm, head).
+    pub module_names: crate::plan::LayerNames,
+    /// Tensor names inside a decoder layer.
+    pub layout: Layout,
+    /// Dimensions of each head that RoPE rotates (the first ones); the rest pass through.
+    pub rotary_dim: usize,
+    /// ALiBi position biases instead of RoPE (Baichuan 13B).
+    pub alibi: bool,
+    /// Normalize each row of the head before using it (Baichuan 2's `NormHead`).
+    pub norm_head: bool,
     /// Multi-head latent attention instead of the standard projections.
     pub mla: Option<Mla>,
     pub moe: Option<Moe>,
@@ -158,6 +230,13 @@ pub struct Config {
 /// Architectures whose decoder layer this crate implements.
 pub const SUPPORTED: &[&str] = &[
     "llama",
+    "glm",
+    "glm4",
+    "chatglm",
+    "baichuan",
+    "internlm",
+    "internlm2",
+    "internlm3",
     "mistral",
     "mixtral",
     "qwen2",
@@ -193,15 +272,18 @@ fn rope_scaling(r: Option<&Value>, max_position_embeddings: Option<f64>) -> Resu
         .and_then(Value::as_str)
         .unwrap_or("default");
     let f = |k: &str| r.get(k).and_then(Value::as_f64).ok_or_else(|| key_error(k));
-    if let Some(p) = r.get("partial_rotary_factor").and_then(Value::as_f64)
-        && p != 1.0
-    {
-        return Err(Error::Unsupported(format!("partial_rotary_factor {p}")));
-    }
     match kind {
         "default" => Ok(RopeScaling::Default),
         "linear" => Ok(RopeScaling::Linear {
             factor: f("factor")?,
+        }),
+        "dynamic" => Ok(RopeScaling::Dynamic {
+            factor: f("factor")?,
+            max_position_embeddings: r
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_f64)
+                .or(max_position_embeddings)
+                .ok_or_else(|| key_error("max_position_embeddings"))?,
         }),
         "llama3" => Ok(RopeScaling::Llama3 {
             factor: f("factor")?,
@@ -237,7 +319,7 @@ fn rope_scaling(r: Option<&Value>, max_position_embeddings: Option<f64>) -> Resu
             })
         }
         other => Err(Error::Unsupported(format!(
-            "rope scaling type `{other}`: Aeroxide supports default, linear, llama3 and yarn"
+            "rope scaling type `{other}`: Aeroxide supports default, linear, dynamic, llama3 and yarn"
         ))),
     }
 }
@@ -246,10 +328,24 @@ impl Config {
     pub fn from_file(path: &Path) -> Result<Self> {
         let text = std::fs::read(path).at(path)?;
         let v: Value = serde_json::from_slice(&text)?;
-        Self::from_value(&v)
+        let dir = path.parent();
+        let modeling = |name: &str| dir.and_then(|d| std::fs::read_to_string(d.join(name)).ok());
+        Self::from_value_with(&v, &modeling)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        Self::from_value_with(v, &|_| None)
+    }
+
+    /// `modeling` reads a file of the checkpoint (a remote-code `modeling_*.py`, read as text to
+    /// tell variants apart; it is never run).
+    pub fn from_value_with(
+        raw_v: &Value,
+        modeling: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let family = Family::of(raw_v, modeling)?;
+        let translated = family.translate(raw_v)?;
+        let v = &translated;
         let text = v.get("text_config");
         let num = |key: &str| {
             get(v, text, key)
@@ -358,7 +454,7 @@ impl Config {
             _ => vec![None; num_hidden_layers],
         };
 
-        let default_head_dim = if mt == "qwen3" {
+        let default_head_dim = if mt == "qwen3" || mt == "glm" {
             128
         } else {
             hidden_size / num_attention_heads
@@ -381,7 +477,16 @@ impl Config {
             Some(m) => m.qk_rope_head_dim,
             None => num("head_dim").unwrap_or(default_head_dim),
         };
+        let partial = float("partial_rotary_factor")
+            .or_else(|| {
+                rope_params
+                    .and_then(|r| r.get("partial_rotary_factor"))
+                    .and_then(Value::as_f64)
+            })
+            .unwrap_or(if mt == "glm" { 0.5 } else { 1.0 });
+        let rotary_dim = (head_dim as f64 * partial) as usize;
         let rope_style = match mt {
+            "glm" => RopeStyle::Complex,
             "deepseek_v2" => RopeStyle::Complex,
             "deepseek_v3" if flag("rope_interleave", true) => RopeStyle::Interleave,
             _ => RopeStyle::Half,
@@ -563,8 +668,15 @@ impl Config {
                 mt,
                 "llama" | "qwen3" | "qwen3_moe" | "deepseek_v2" | "deepseek_v3"
             ) && flag("attention_bias", false),
-            qkv_bias: mt == "qwen2" || (mt == "qwen2_moe" && flag("qkv_bias", true)),
+            qkv_bias: mt == "qwen2"
+                || (mt == "qwen2_moe" && flag("qkv_bias", true))
+                || (mt == "glm" && flag("attention_bias", true)),
             mlp_bias: matches!(mt, "llama" | "deepseek_v2") && flag("mlp_bias", false),
+            module_names: family.module_names(num_hidden_layers),
+            layout: family.layout(),
+            rotary_dim,
+            alibi: family.alibi(),
+            norm_head: family.norm_head(),
             qk_norm: matches!(mt, "qwen3" | "qwen3_moe"),
             mla,
             moe,
@@ -579,13 +691,32 @@ impl Config {
 
     /// Rotary inverse frequencies, as transformers computes them in float32.
     pub fn inv_freq(&self) -> Vec<f32> {
-        let dim = self.head_dim;
+        self.inv_freq_for(0)
+    }
+
+    /// Rotary inverse frequencies for a sequence of `seq_len` positions (dynamic NTK depends on it).
+    pub fn inv_freq_for(&self, seq_len: usize) -> Vec<f32> {
+        let dim = self.rotary_dim;
+        if let RopeScaling::Dynamic {
+            factor,
+            max_position_embeddings: max,
+        } = self.rope_scaling
+            && seq_len as f64 > max
+        {
+            let d = dim as f64;
+            let base = self.rope_theta
+                * ((factor * seq_len as f64 / max) - (factor - 1.0)).powf(d / (d - 2.0));
+            return (0..dim)
+                .step_by(2)
+                .map(|i| 1.0 / (base as f32).powf(i as f32 / dim as f32))
+                .collect();
+        }
         let mut inv: Vec<f32> = (0..dim)
             .step_by(2)
             .map(|i| 1.0 / (self.rope_theta as f32).powf(i as f32 / dim as f32))
             .collect();
         match self.rope_scaling {
-            RopeScaling::Default => {}
+            RopeScaling::Default | RopeScaling::Dynamic { .. } => {}
             RopeScaling::Yarn {
                 factor,
                 beta_fast,
@@ -691,12 +822,12 @@ mod tests {
             c.inv_freq(),
             plain.iter().map(|f| f / 4.0).collect::<Vec<_>>()
         );
-        v["rope_scaling"] = json!({"rope_type":"dynamic","factor":4.0});
+        v["rope_scaling"] = json!({"rope_type":"longrope","factor":4.0});
         assert!(
             Config::from_value(&v)
                 .unwrap_err()
                 .to_string()
-                .contains("dynamic")
+                .contains("longrope")
         );
         v["rope_scaling"] = json!({"rope_type":"llama3","factor":8.0});
         assert!(
@@ -716,5 +847,253 @@ mod tests {
         v["hidden_act"] = json!("xielu");
         assert!(Config::from_value(&v).is_err());
         assert!(Config::from_value(&json!({"model_type":"chatglm"})).is_err());
+    }
+}
+
+/// Families whose checkpoints use their own names or layouts for an architecture transformers
+/// has built in. `translate` rewrites their config into that architecture's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// Llama names: everything transformers ships with `model.layers.N.self_attn.q_proj`.
+    Standard,
+    /// GLM-4-9B in transformers' layout (`glm`): fused `gate_up_proj`.
+    Glm,
+    /// GLM-4-0414 (`glm4`): GLM plus norms after attention and after the MLP.
+    Glm4,
+    /// ChatGLM 2/3 and the original GLM-4-9B (`chatglm`): GLM under `transformer.encoder`.
+    ChatGlm,
+    /// InternLM 2 / 2.5 (`internlm2`): Llama with a grouped `wqkv`.
+    InternLm2,
+    /// Baichuan 1 / 2 (`baichuan`): Llama with a fused `W_pack`.
+    Baichuan { alibi: bool, norm_head: bool },
+}
+
+fn set(out: &mut Value, key: &str, value: Value) {
+    if let Some(o) = out.as_object_mut() {
+        o.insert(key.to_string(), value);
+    }
+}
+
+impl Family {
+    fn of(v: &Value, modeling: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        Ok(
+            match v
+                .get("model_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "glm" => Self::Glm,
+                "glm4" => Self::Glm4,
+                "chatglm" => Self::ChatGlm,
+                "internlm2" => Self::InternLm2,
+                "baichuan" => {
+                    // The 7B and 13B models share a model_type and differ in their modeling code: read
+                    // it as text when the checkpoint ships it, else go by the config.
+                    let code = modeling("modeling_baichuan.py");
+                    let alibi = match &code {
+                        Some(c) => c.contains("_gen_alibi_mask"),
+                        None => v.get("max_position_embeddings").is_none(),
+                    };
+                    let norm_head = match &code {
+                        Some(c) => c.contains("class NormHead"),
+                        None => v.get("vocab_size").and_then(Value::as_u64) == Some(125_696),
+                    };
+                    Self::Baichuan { alibi, norm_head }
+                }
+                _ => Self::Standard,
+            },
+        )
+    }
+
+    fn translate(self, v: &Value) -> Result<Value> {
+        let mut out = v.clone();
+        let get = |k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
+        let flag = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
+        match v
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "glm4" => set(&mut out, "model_type", "glm".into()),
+            "chatglm" => {
+                for (k, why) in [
+                    ("rmsnorm", true),
+                    ("post_layer_norm", true),
+                    ("apply_residual_connection_post_layernorm", false),
+                    ("add_bias_linear", false),
+                ] {
+                    if flag(k, why) != why {
+                        return Err(Error::Unsupported(format!("ChatGLM with `{k}: {}`", !why)));
+                    }
+                }
+                set(&mut out, "model_type", "glm".into());
+                let layers = get("num_layers").or_else(|| get("num_hidden_layers"));
+                set(&mut out, "num_hidden_layers", layers.unwrap_or(Value::Null));
+                set(
+                    &mut out,
+                    "vocab_size",
+                    get("padded_vocab_size").unwrap_or(Value::Null),
+                );
+                set(
+                    &mut out,
+                    "intermediate_size",
+                    get("ffn_hidden_size").unwrap_or(Value::Null),
+                );
+                set(
+                    &mut out,
+                    "head_dim",
+                    get("kv_channels").unwrap_or(Value::Null),
+                );
+                let kv = if flag("multi_query_attention", false) {
+                    get("multi_query_group_num")
+                } else {
+                    get("num_attention_heads")
+                };
+                set(&mut out, "num_key_value_heads", kv.unwrap_or(Value::Null));
+                set(
+                    &mut out,
+                    "rms_norm_eps",
+                    get("layernorm_epsilon").unwrap_or(1e-5.into()),
+                );
+                let ratio = v.get("rope_ratio").and_then(Value::as_f64).unwrap_or(1.0);
+                set(&mut out, "rope_theta", (10000.0 * ratio).into());
+                set(&mut out, "partial_rotary_factor", 0.5.into());
+                set(
+                    &mut out,
+                    "attention_bias",
+                    flag("add_qkv_bias", false).into(),
+                );
+                set(&mut out, "tie_word_embeddings", false.into());
+                set(&mut out, "rope_scaling", Value::Null);
+            }
+            "internlm" => {
+                set(&mut out, "model_type", "llama".into());
+                let bias = flag("bias", true);
+                set(&mut out, "attention_bias", bias.into());
+                set(&mut out, "mlp_bias", false.into());
+                let rotary = v
+                    .get("rotary")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({"base": 10000, "type": "dynamic"}));
+                set(
+                    &mut out,
+                    "rope_theta",
+                    rotary.get("base").cloned().unwrap_or(10000.into()),
+                );
+                let scaling = match rotary.get("type").and_then(Value::as_str) {
+                    Some("dynamic") => serde_json::json!({
+                        "rope_type": "dynamic",
+                        "factor": rotary.get("scaling_factor").and_then(Value::as_f64).unwrap_or(1.0),
+                        "original_max_position_embeddings": get("max_position_embeddings").unwrap_or(2048.into()),
+                    }),
+                    Some("origin") | None => Value::Null,
+                    Some(other) => {
+                        return Err(Error::Unsupported(format!(
+                            "InternLM rotary type `{other}`"
+                        )));
+                    }
+                };
+                set(&mut out, "rope_scaling", scaling);
+            }
+            "internlm2" => {
+                set(&mut out, "model_type", "llama".into());
+                set(&mut out, "attention_bias", flag("bias", false).into());
+                set(&mut out, "mlp_bias", false.into());
+            }
+            "internlm3" => {
+                let qkv = flag("qkv_bias", flag("attention_bias", false));
+                let mlp = flag("bias", flag("mlp_bias", false));
+                if qkv != mlp {
+                    return Err(Error::Unsupported(
+                        "InternLM3 with qkv_bias different from bias".into(),
+                    ));
+                }
+                set(&mut out, "model_type", "llama".into());
+                set(&mut out, "attention_bias", qkv.into());
+                set(&mut out, "mlp_bias", mlp.into());
+            }
+            "baichuan" => {
+                set(&mut out, "model_type", "llama".into());
+                set(&mut out, "attention_bias", false.into());
+                set(&mut out, "mlp_bias", false.into());
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn module_names(self, layers: usize) -> crate::plan::LayerNames {
+        let mut n = crate::plan::LayerNames {
+            max_layers: Some(layers),
+            ..crate::plan::LayerNames::default()
+        };
+        match self {
+            Self::ChatGlm => {
+                n.embed = "transformer.embedding.word_embeddings".into();
+                n.layer_prefix = "transformer.encoder.layers".into();
+                n.norm = "transformer.encoder.final_layernorm".into();
+                n.lm_head = "transformer.output_layer".into();
+            }
+            Self::InternLm2 => {
+                n.embed = "model.tok_embeddings".into();
+                n.lm_head = "output".into();
+            }
+            _ => {}
+        }
+        n
+    }
+
+    fn layout(self) -> Layout {
+        let mut l = Layout::llama();
+        match self {
+            Self::Standard => {}
+            Self::Glm | Self::Glm4 => {
+                l.mlp = MlpNames::FusedGateUp {
+                    gate_up: "mlp.gate_up_proj".into(),
+                    down: "mlp.down_proj".into(),
+                };
+                if self == Self::Glm4 {
+                    l.sandwich = Some((
+                        "post_self_attn_layernorm".into(),
+                        "post_mlp_layernorm".into(),
+                    ));
+                }
+            }
+            Self::ChatGlm => {
+                l.qkv = Qkv::Fused("self_attention.query_key_value".into());
+                l.o = "self_attention.dense".into();
+                l.mlp = MlpNames::FusedGateUp {
+                    gate_up: "mlp.dense_h_to_4h".into(),
+                    down: "mlp.dense_4h_to_h".into(),
+                };
+            }
+            Self::InternLm2 => {
+                l.input_norm = "attention_norm".into();
+                l.post_attention_norm = "ffn_norm".into();
+                l.qkv = Qkv::Grouped("attention.wqkv".into());
+                l.o = "attention.wo".into();
+                l.mlp = MlpNames::Separate {
+                    gate: "feed_forward.w1".into(),
+                    up: "feed_forward.w3".into(),
+                    down: "feed_forward.w2".into(),
+                };
+            }
+            Self::Baichuan { .. } => l.qkv = Qkv::Fused("self_attn.W_pack".into()),
+        }
+        l
+    }
+
+    fn alibi(self) -> bool {
+        matches!(self, Self::Baichuan { alibi: true, .. })
+    }
+
+    fn norm_head(self) -> bool {
+        matches!(
+            self,
+            Self::Baichuan {
+                norm_head: true,
+                ..
+            }
+        )
     }
 }

@@ -39,7 +39,7 @@ def main():
     ap.add_argument("--new-tokens", type=int, default=20)
     ap.add_argument("--tolerance", type=float, default=1e-4)
     ap.add_argument("--python", default=sys.executable)
-    ap.add_argument("--reference", choices=["airllm", "transformers"], default="airllm",
+    ap.add_argument("--reference", choices=["airllm", "transformers", "alibi"], default="airllm",
                     help="what to compare against (transformers for models AirLLM cannot load, ADR-014)")
     ap.add_argument("--out", default=str(HERE / "RESULTS.md"))
     ap.add_argument("--keep-splits", action="store_true", help="keep each model's split copies")
@@ -47,23 +47,30 @@ def main():
     args = ap.parse_args()
     work = Path(args.work)
     os.environ["AEROXIDE_REFERENCE"] = args.reference
+    # Baichuan 13B has no built-in equal: compare with the re-implementation in ref_alibi.py.
+    ref_script = ([str(HERE / "ref_alibi.py"), "run"] if args.reference == "alibi"
+                  else [str(HERE / "airllm_reference.py")])
     work.mkdir(parents=True, exist_ok=True)
 
     from huggingface_hub import snapshot_download
 
     rows, failures = [], []
-    for model in args.model:
+    for spec in args.model:
+        # `model=reference` runs the reference on another checkpoint of the same weights (a family
+        # checkpoint and the transformers built-in it equals, see make_families.py).
+        model, _, ref_model = spec.partition("=")
         path = model if os.path.isdir(model) else snapshot_download(
             model, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
-        tag = model.replace("/", "--")
+        ref_path = ref_model or path
+        tag = model.replace("/", "--").replace(os.sep, "--")
         # Split once with each tool before timing, so no measurement includes the split.
         subprocess.run([args.aeroxide, "split", path, "--split-dir", str(work / f"{tag}-aeroxide")],
                        check=True, capture_output=True)
-        run([args.python, str(HERE / "airllm_reference.py"), path, PROMPTS[0], "1",
+        run([args.python, *ref_script, ref_path, PROMPTS[0], "1",
              str(work / f"{tag}-airllm")])
         for i, prompt in enumerate(PROMPTS):
             ref_json = work / f"{tag}-{i}-airllm.json"
-            ref_cmd = [args.python, str(HERE / "airllm_reference.py"), path, prompt,
+            ref_cmd = [args.python, *ref_script, ref_path, prompt,
                        str(args.new_tokens), str(work / f"{tag}-airllm"), str(ref_json)]
             ref = min((run(ref_cmd) for _ in range(args.repeat)), key=lambda r: r["generate_s"])
             ref_scores = json.load(open(ref_json))["first_logits"]
@@ -92,7 +99,7 @@ def main():
             for suffix in ("aeroxide", "airllm"):
                 shutil.rmtree(work / f"{tag}-{suffix}", ignore_errors=True)
 
-    ref_name = "AirLLM" if args.reference == "airllm" else "transformers"
+    ref_name = {"airllm": "AirLLM", "transformers": "transformers", "alibi": "ref_alibi.py"}[args.reference]
     lines = [
         f"# Aeroxide vs {ref_name}",
         "",

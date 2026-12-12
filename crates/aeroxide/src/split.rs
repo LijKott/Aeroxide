@@ -176,8 +176,12 @@ pub struct SplitReport {
     pub already_done: bool,
 }
 
-/// The module names of a checkpoint, with `max_layers` from its `config.json` when it has one.
+/// The module names of a checkpoint: from its `config.json` when Aeroxide can read it, else the
+/// Llama names with `max_layers` from the config.
 pub fn layer_names_for(checkpoint: &Path) -> LayerNames {
+    if let Ok(cfg) = crate::config::Config::from_file(&checkpoint.join("config.json")) {
+        return cfg.module_names;
+    }
     let layers = std::fs::read(checkpoint.join("config.json"))
         .ok()
         .and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok())
