@@ -1,0 +1,6 @@
+/target
+rust/*/target
+rust/*/python/**/*.so
+__pycache__/
+*.pyc
+.rust-anything/cache

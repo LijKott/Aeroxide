@@ -1,0 +1,62 @@
+{
+  "unit": "airllm/utils.py",
+  "files": 5,
+  "fingerprint": "a0d4e4132db3a7ee",
+  "file_sha256": {
+    "airllm/persist/__init__.py": "874b1b1e11889eff5e96e514182c4b01d43bfd0efac867d754aab04a620fd15e",
+    "airllm/persist/mlx_model_persister.py": "d9c3c7db6b3dc0835958cdca64a72a1883fcac958502d5fd43881bd9b77135ec",
+    "airllm/persist/model_persister.py": "265ebe565c75e9c680e5004d9b2cc7962c04ded4b4af8742f88eefca56812924",
+    "airllm/persist/safetensor_model_persister.py": "998962653b80456ae38401ce57e4ac3a6efa3815167f580503bee0fdc54d4e59",
+    "airllm/utils.py": "ad3fe758b27e6a47d8dc3ef1350bbf153683bce95724cd01cd839f89d95e0ec8"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": true,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "US/Mountain"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "en_US.UTF-8"
+  },
+  "cases": 202,
+  "cases_hash": "6cf86b5946242227",
+  "coverage": {
+    "lines": 561,
+    "reached": 80,
+    "files": [
+      {
+        "file": "airllm/utils.py",
+        "lines": 561,
+        "reached": 80,
+        "missed": "20, 34, 48-54, 56-62, 64-65, 67-70, 79-82, 84-85, 97-101, 105-109, 112-114, 116-118, 120-129, 131-132, 134-140, 142, 164-169, 171-178, 180-181, 190-197, 199-207, 209-221, 225-227, 231-244, 246, 252-256, 258-262, 264-276, 278-279, 281-290, 292-311, 313-316, 318-319, 324-332, 344-350, 353, 366, 368-371, 373-375, 377, 388-389, 391-394, 396-398, 400, 402, 437-438, 447-451, 456, 458-459, 461, 465-467, 469, 474-476, 478-481, 483, 486-488, 490, 492-495, 506-528, 530, 533-534, 536-538, 550-553, 555-566, 575-577, 579, 582, 584-585, 590-598, 600-604, 606-609, 611-612, 615-616, 618, 620-621, 623, 625-626, 630-632, 637-639, 648-651, 653, 657, 659, 662-664, 666-667, 669-670, 672, 679, 682-693, 695-696, 700, 703-704, 707-709, 714-721, 723, 725, 727-731, 733-741, 744-750, 754-755, 760, 762-763, 765-768, 770, 773-776, 778-779, 781-785, 788-790, 792-797, 799-803, 807-808, 810, 814-816, 819-823, 827-830, 832, 859, 863, 865-868, 870-871, 876, 878, 882-887, 892, 909-911"
+      }
+    ]
+  },
+  "generated": 202,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "python3",
+    "version": "Python 3.14.10"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/split-plan-rs",
+      "--inputs",
+      "/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl",
+      "--messages"
+    ],
+    "cwd": "../.."
+  }
+}

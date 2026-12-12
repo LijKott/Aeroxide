@@ -1,0 +1,183 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "airllm/utils.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "split-plan-rs",
+  "exports": [
+    {
+      "name": "cpu_resident_module_names",
+      "file": "airllm/utils.py",
+      "line": 405,
+      "params": [
+        {
+          "name": "layer_names",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "index_keys",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "layer_owner",
+      "file": "airllm/utils.py",
+      "line": 426,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "layer_prefixes",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "save_quant_state_to_dict",
+      "file": "airllm/utils.py",
+      "line": 43,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "clean_memory",
+      "file": "airllm/utils.py",
+      "line": 78,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "default_device",
+      "file": "airllm/utils.py",
+      "line": 88,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "uncompress_layer_state_dict",
+      "file": "airllm/utils.py",
+      "line": 104,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "merge_ngram_embedding_shards",
+      "file": "airllm/utils.py",
+      "line": 158,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "load_merged_ngram_embedding",
+      "file": "airllm/utils.py",
+      "line": 184,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "ngram_mmap_exists",
+      "file": "airllm/utils.py",
+      "line": 224,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "persist_ngram_mmap",
+      "file": "airllm/utils.py",
+      "line": 249,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "open_ngram_mmap_table",
+      "file": "airllm/utils.py",
+      "line": 322,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "layer_tensor_names",
+      "file": "airllm/utils.py",
+      "line": 435,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "load_layer_subset",
+      "file": "airllm/utils.py",
+      "line": 441,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "load_layer",
+      "file": "airllm/utils.py",
+      "line": 454,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "check_space",
+      "file": "airllm/utils.py",
+      "line": 473,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "compress_layer_state_dict",
+      "file": "airllm/utils.py",
+      "line": 505,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "remove_real_and_linked_file",
+      "file": "airllm/utils.py",
+      "line": 532,
+      "reason": "reads the environment (`os.path.realpath`): the recording would hold this machine's value"
+    },
+    {
+      "name": "link_or_copy_file",
+      "file": "airllm/utils.py",
+      "line": 542,
+      "reason": "reads the environment (`os.path.realpath`): the recording would hold this machine's value"
+    },
+    {
+      "name": "split_and_save_layers",
+      "file": "airllm/utils.py",
+      "line": 569,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "find_or_create_local_splitted_path",
+      "file": "airllm/utils.py",
+      "line": 834,
+      "reason": "torch/filesystem; ported in the aeroxide engine and checked end to end"
+    },
+    {
+      "name": "NotEnoughSpaceException",
+      "file": "airllm/utils.py",
+      "line": 74,
+      "reason": "class: inherits from Exception"
+    },
+    {
+      "name": "MmapEmbedding",
+      "file": "airllm/utils.py",
+      "line": 335,
+      "reason": "class: inherits from nn.Module, public attribute `weight`"
+    }
+  ],
+  "messages": true,
+  "end_state": "replace"
+}

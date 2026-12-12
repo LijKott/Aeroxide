@@ -1,0 +1,202 @@
+{"fn": "cpu_resident_module_names", "args": [true, {"a": "b"}], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, "x"], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], {"a": {"b": "c"}}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, []], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, null], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], "x"], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, 0], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, "x"], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, {}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], {}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], {"a": "b"}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", "x"], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, true], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, []], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", 0], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], []], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, {"a": {"b": "c"}}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, ["a", 1]], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, null], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, {"a": {"b": "c"}}], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, true], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, 0], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, {}], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, true], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, {"a": "b"}], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, []], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, null], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, ["a", 1]], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, 0], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], {"a": {"b": "c"}}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, {"a": {"b": "c"}}], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, ["a", 1]], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", {"a": {"b": "c"}}], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, {}], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], true], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, {"a": {"b": "c"}}], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, true], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, ["a", 1]], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], 0], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, ["a", 1]], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], "x"], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], null], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, {"a": "b"}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", []], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, null], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], {}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, []], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, {"a": "b"}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], true], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, null], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, true], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], null], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], ["a", 1]], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], {"a": "b"}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [["a", 1], 0], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, "x"], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", {"a": "b"}], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", null], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, {"a": {"b": "c"}}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, null], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, "x"], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], ["a", 1]], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, "x"], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", {}], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, 0], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, []], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, 0], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{}, 0], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, {}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, "x"], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, []], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", ["a", 1]], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [0, {}], "error": "AttributeError: 'int' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": {"b": "c"}}, {"a": {"b": "c"}}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, {"a": "b"}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", true], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, true], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, ["a", 1]], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[], []], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"a": "b"}, {}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [null, {"a": "b"}], "error": "AttributeError: 'NoneType' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["X", "x"], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": ["x", "X"], "error": "AttributeError: 'str' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"zebra": 1, "apple": 2, "10": 3, "2": 4, "é": 5, "Apple": 6}, {"a": "b"}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [{"n": 9007199254740993, "f": 1e+21, "t": 0.1, "neg": -7}, {"a": "b"}], "ok": [], "post": true}
+{"fn": "cpu_resident_module_names", "args": [[3, 1, 2], {"a": "b"}], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, {"zebra": 1, "apple": 2, "10": 3, "2": 4, "é": 5, "Apple": 6}], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, {"n": 9007199254740993, "f": 1e+21, "t": 0.1, "neg": -7}], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "cpu_resident_module_names", "args": [true, [3, 1, 2]], "error": "AttributeError: 'bool' object has no attribute 'get'", "post": true}
+{"fn": "layer_owner", "args": [[], null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [true, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, ["a", 1]], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": ["x", "x"], "ok": "x", "post": true}
+{"fn": "layer_owner", "args": [{}, {"a": {"b": "c"}}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": ["x", null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [[], "x"], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": ["x", []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{}, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": ["x", ["a", 1]], "error": "TypeError: startswith first arg must be str or a tuple of str, not int", "post": true}
+{"fn": "layer_owner", "args": [{}, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": ["x", {"a": {"b": "c"}}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [[], {"a": "b"}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [null, {"a": "b"}], "error": "AttributeError: 'NoneType' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [null, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, ["a", 1]], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, {"a": "b"}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [true, ["a", 1]], "error": "AttributeError: 'bool' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [true, "x"], "error": "AttributeError: 'bool' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{}, {"a": "b"}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [0, {"a": "b"}], "error": "AttributeError: 'int' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], {"a": {"b": "c"}}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [true, {"a": "b"}], "error": "AttributeError: 'bool' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, {"a": {"b": "c"}}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], ["a", 1]], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [true, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, {"a": {"b": "c"}}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [0, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [[], {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [0, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [null, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [null, "x"], "error": "AttributeError: 'NoneType' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], {"a": {"b": "c"}}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": ["x", 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [null, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{}, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [0, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, "x"], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], ["a", 1]], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [null, {"a": {"b": "c"}}], "error": "AttributeError: 'NoneType' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [0, "x"], "error": "AttributeError: 'int' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [["a", 1], null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{}, "x"], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [0, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [["a", 1], {"a": "b"}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [true, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{}, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": ["x", true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{}, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, {"a": "b"}], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [null, ["a", 1]], "error": "AttributeError: 'NoneType' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": ["x", {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": ["x", {"a": "b"}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [null, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], "x"], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [null, {}], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [[], true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [true, {"a": {"b": "c"}}], "error": "AttributeError: 'bool' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [0, true], "error": "TypeError: 'bool' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [["a", 1], []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [{}, ["a", 1]], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [true, 0], "error": "TypeError: 'int' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [true, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"a": {"b": "c"}}, []], "ok": null, "post": true}
+{"fn": "layer_owner", "args": [0, ["a", 1]], "error": "AttributeError: 'int' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [0, {"a": {"b": "c"}}], "error": "AttributeError: 'int' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"a": "b"}, "x"], "error": "AttributeError: 'dict' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [{"zebra": 1, "apple": 2, "10": 3, "2": 4, "é": 5, "Apple": 6}, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [{"n": 9007199254740993, "f": 1e+21, "t": 0.1, "neg": -7}, null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [[3, 1, 2], null], "error": "TypeError: 'NoneType' object is not iterable", "post": true}
+{"fn": "layer_owner", "args": [[], {"zebra": 1, "apple": 2, "10": 3, "2": 4, "é": 5, "Apple": 6}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], {"n": 9007199254740993, "f": 1e+21, "t": 0.1, "neg": -7}], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": [[], [3, 1, 2]], "error": "AttributeError: 'list' object has no attribute 'startswith'", "post": true}
+{"fn": "layer_owner", "args": ["model.layers.3.self_attn.q_proj.weight", ["model.embed_tokens.", "model.layers.0.", "model.layers.1.", "model.layers.2.", "model.layers.3.", "model.norm.", "lm_head."]], "ok": "model.layers.3.", "post": true,"from":{"source":"inputs","line":1,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["model.layers.12.mlp.down_proj.weight", ["model.layers.1.", "model.layers.12.", "model.layers.12.ple.", "model.norm."]], "ok": "model.layers.12.", "post": true,"from":{"source":"inputs","line":2,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["model.layers.12.ple.table", ["model.layers.1.", "model.layers.12.", "model.layers.12.ple.", "model.norm."]], "ok": "model.layers.12.ple.", "post": true,"from":{"source":"inputs","line":3,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["lm_head.weight", ["model.embed_tokens.", "model.norm."]], "ok": null, "post": true,"from":{"source":"inputs","line":4,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["model.layers.1.x", {"$tuple": ["model.layers.1.", "model.layers.1."]}], "ok": "model.layers.1.", "post": true,"from":{"source":"inputs","line":5,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["model.layers.1.x", [{"$tuple": ["model.", "zz"]}, "model.layers.1."]], "ok": "model.layers.1.", "post": true,"from":{"source":"inputs","line":6,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["vision_tower.blocks.0.w", {"model.": 1, "vision_tower.": 2}], "ok": "vision_tower.", "post": true,"from":{"source":"inputs","line":7,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["ñandú.capa.1", ["ñandú.", "ñandú.capa."]], "ok": "ñandú.capa.", "post": true,"from":{"source":"inputs","line":8,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["abc", ""], "ok": null, "post": true,"from":{"source":"inputs","line":9,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["abc", "ab"], "ok": "a", "post": true,"from":{"source":"inputs","line":10,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": [null, ["a"]], "error": "AttributeError: 'NoneType' object has no attribute 'startswith'", "post": true,"from":{"source":"inputs","line":11,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["a", [null]], "error": "TypeError: startswith first arg must be str or a tuple of str, not NoneType", "post": true,"from":{"source":"inputs","line":12,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": ["a", [{"$tuple": [1]}]], "error": "TypeError: tuple for startswith must only contain str, not int", "post": true,"from":{"source":"inputs","line":13,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": [{"$bytes": [97, 98]}, [{"$bytes": [97]}]], "ok": {"$bytes": [97]}, "post": true,"from":{"source":"inputs","line":14,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "layer_owner", "args": [{"$bytes": [97, 98]}, ["a"]], "error": "TypeError: startswith first arg must be bytes or a tuple of bytes, not str", "post": true,"from":{"source":"inputs","line":15,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"embed": "model.embed_tokens", "cpu_resident": ["model.ngram_embed"], "cpu_resident_marker": ".ple_table"}, ["model.layers.0.ple_table.weight", "model.layers.0.ple_table.bias", "model.layers.0.mlp.w", "model.layers.7.ple_table.weight", "model.ngram_embed.weight"]], "ok": ["model.ngram_embed", "model.layers.0.ple_table", "model.layers.7.ple_table"], "post": true,"from":{"source":"inputs","line":16,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": ".ple"}, ["a.ple.b", "a.ple.c", "b.ple"]], "ok": ["a.ple", "b.ple"], "post": true,"from":{"source":"inputs","line":17,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": ""}, [1, 2]], "ok": [], "post": true,"from":{"source":"inputs","line":18,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": "x"}, [1]], "error": "AttributeError: 'int' object has no attribute 'find'", "post": true,"from":{"source":"inputs","line":19,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": 5}, ["a"]], "error": "TypeError: find() argument 1 must be str, not int", "post": true,"from":{"source":"inputs","line":20,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident": null}, []], "error": "TypeError: 'NoneType' object is not iterable", "post": true,"from":{"source":"inputs","line":21,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident": {"$tuple": ["a", "b"]}, "cpu_resident_marker": "a"}, ["xa", "a"]], "ok": ["a", "b", "xa"], "post": true,"from":{"source":"inputs","line":22,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident": [], "cpu_resident_marker": "é"}, ["café.x", "café.y", "thé"]], "ok": ["café", "thé"], "post": true,"from":{"source":"inputs","line":23,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": {"$bytes": [98]}}, [{"$bytes": [97, 98, 99]}]], "ok": [{"$bytes": [97, 98]}], "post": true,"from":{"source":"inputs","line":24,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [{"cpu_resident_marker": "m"}, "mom"], "ok": ["m"], "post": true,"from":{"source":"inputs","line":25,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
+{"fn": "cpu_resident_module_names", "args": [["cpu_resident"], []], "error": "AttributeError: 'list' object has no attribute 'get'", "post": true,"from":{"source":"inputs","line":26,"file":"/tmp/claude-1000/s/487501644461/scratchpad/split_inputs.jsonl"}}
