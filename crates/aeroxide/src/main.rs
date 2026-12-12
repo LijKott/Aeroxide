@@ -110,7 +110,7 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             let r = aeroxide::split::split_and_save_layers(
                 &path,
                 split_dir.as_deref(),
-                &aeroxide::plan::LayerNames::default(),
+                &aeroxide::split::layer_names_for(&path),
             )?;
             if r.already_done {
                 println!("saved layers already found in {}", r.saving_path.display());

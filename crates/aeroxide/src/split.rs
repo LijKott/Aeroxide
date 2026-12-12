@@ -176,6 +176,26 @@ pub struct SplitReport {
     pub already_done: bool,
 }
 
+/// The module names of a checkpoint, with `max_layers` from its `config.json` when it has one.
+pub fn layer_names_for(checkpoint: &Path) -> LayerNames {
+    let layers = std::fs::read(checkpoint.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("num_hidden_layers")
+                .or_else(|| {
+                    v.get("text_config")
+                        .and_then(|t| t.get("num_hidden_layers"))
+                })
+                .and_then(serde_json::Value::as_u64)
+        })
+        .map(|n| n as usize);
+    LayerNames {
+        max_layers: layers,
+        ..LayerNames::default()
+    }
+}
+
 /// `split_and_save_layers` for an uncompressed safetensors checkpoint.
 pub fn split_and_save_layers(
     checkpoint: &Path,

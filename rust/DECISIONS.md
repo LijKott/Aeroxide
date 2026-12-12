@@ -97,3 +97,29 @@ Status: accepted (2026-12-12), supersedes the reference copy of ADR-005
 Decision: the copies of AirLLM's Python package and tests, and the rust-anything PyO3 scaffold of
 the helper unit, are removed. The helper recording moves to `crates/aeroxide/tests/data`; the
 parity scripts run against an AirLLM installed outside the repository.
+
+## ADR-014: Mixture-of-experts models are checked against transformers
+Status: accepted (2026-12-12)
+Context: AirLLM (upstream 7101144) cannot load Mixtral, Qwen2/3-MoE or DeepSeek V2/V3 with
+transformers 5: its splitter keeps the per-expert checkpoint names (`block_sparse_moe.experts.0.w1`)
+while transformers 5 builds fused expert parameters, and AirLLM has no conversion
+(`AttributeError: 'MixtralDecoderLayer' object has no attribute 'block_sparse_moe'`).
+Decision: for these architectures `bench/parity.py --reference transformers` compares against
+transformers itself, the code AirLLM wraps, with the same bar (same tokens, scores within 1e-4).
+
+## ADR-015: Fine-grained FP8 uses fixed blocks
+Status: accepted (2026-12-12)
+Context: DeepSeek-V3/R1 and Kimi K2 ship e4m3 weights with float32 `weight_scale_inv` per
+128 x 128 block; some matrices (DeepSeek-V3's 576-row `kv_a_proj_with_mqa`) end in a partial
+block. transformers' CPU loader derives the block from the scale grid, which is wrong (or raises)
+for partial blocks; its GPU path and DeepSeek's reference use the fixed block size.
+Decision: Aeroxide reads FP8 weights in place and multiplies by the fixed-block scale in float32,
+exactly like transformers' dequantization where it is right. Other quantization methods are refused.
+
+## ADR-016: Kimi K3 is deferred
+Status: accepted (2026-12-12)
+Context: Kimi K3 (`kimi_k3` / `kimi_linear`) is a new architecture: delta-rule linear attention
+layers, gated MLA, latent MoE, a `situ` activation, attention residuals and MXFP4 experts, in about
+2,600 lines of remote code that requires CUDA and flash-attn even to run.
+Decision: Aeroxide refuses it with a message saying so, rather than ship a port nothing here can
+check. Kimi K2 (the DeepSeek-V3 architecture) is supported.

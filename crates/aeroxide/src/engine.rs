@@ -112,23 +112,35 @@ pub fn load_module(
     dtype: DType,
     device: &Device,
     populate: bool,
+    fp8_block: Option<[usize; 2]>,
 ) -> Result<Weights> {
     let path = layer_file(split_path, module);
     let file = std::fs::File::open(&path).at(&path)?;
     // SAFETY: split files are written once by `split` and only read afterwards.
     let map = unsafe { memmap2::Mmap::map(&file) }.at(&path)?;
-    if populate {
-        // Start reading the file from disk now, without mapping its pages: a cold layer arrives
-        // while the previous one computes, and a cached one costs nothing extra.
-        let _ = map.advise(memmap2::Advice::WillNeed);
-    }
-    let map = std::sync::Arc::new(map);
     let bad = |e: safetensors::SafeTensorError| Error::Checkpoint {
         path: path.clone(),
         message: e.to_string(),
     };
     let (header_len, meta) = SafeTensors::read_metadata(&map).map_err(bad)?;
     let data_start = 8 + header_len;
+    if populate {
+        // Start reading the file from disk now, without mapping its pages: a cold layer arrives
+        // while the previous one computes, and a cached one costs nothing extra. Routed experts
+        // are left out: a token reads only the few it is routed to.
+        let infos = meta.tensors();
+        if infos.keys().any(|n| n.contains(".experts.")) {
+            for (name, info) in &infos {
+                if !name.contains(".experts.") {
+                    let (s, e) = info.data_offsets;
+                    let _ = map.advise_range(memmap2::Advice::WillNeed, data_start + s, e - s);
+                }
+            }
+        } else {
+            let _ = map.advise(memmap2::Advice::WillNeed);
+        }
+    }
+    let map = std::sync::Arc::new(map);
     let keep_raw = device.is_cpu() && dtype == DType::F32;
     let mut tensors = HashMap::new();
     let mut raw = HashMap::new();
@@ -142,6 +154,7 @@ pub fn load_module(
             safetensors::Dtype::BF16 => Some(RawDtype::BF16),
             safetensors::Dtype::F16 => Some(RawDtype::F16),
             safetensors::Dtype::F32 => Some(RawDtype::F32),
+            safetensors::Dtype::F8_E4M3 => Some(RawDtype::F8E4M3),
             _ => None,
         };
         if let (true, 2, Some(rd)) = (keep_raw, info.shape.len(), raw_dtype) {
@@ -171,6 +184,7 @@ pub fn load_module(
         tensors,
         map: (!raw.is_empty()).then_some(map),
         raw,
+        fp8_block,
     })
 }
 
@@ -179,7 +193,7 @@ impl Aeroxide {
     pub fn from_pretrained(model: &str, opts: Options) -> Result<Self> {
         let model_path = split::resolve_checkpoint(model)?;
         let config = Config::from_file(&model_path.join("config.json"))?;
-        let names = LayerNames::default();
+        let names = split::layer_names_for(&model_path);
         let report = split::split_and_save_layers(
             &model_path,
             opts.layer_shards_saving_path.as_deref(),
@@ -283,6 +297,7 @@ impl Aeroxide {
         let split_path = self.split_path.clone();
         let (dtype, device) = (self.dtype, self.opts.device.clone());
         let prefetch = self.opts.prefetching;
+        let fp8_block = self.config.fp8_block;
         let embed_file = self.module_file(&Module::Embed);
         let embed_is_head = self.head_file == embed_file;
         let result = std::thread::scope(|scope| -> Result<Tensor> {
@@ -295,7 +310,7 @@ impl Aeroxide {
                     for f in &to_load {
                         let t = Instant::now();
                         let populate = *f != embed_file || embed_is_head;
-                        let w = load_module(&split_path, f, dtype, &device, populate)
+                        let w = load_module(&split_path, f, dtype, &device, populate, fp8_block)
                             .map(|w| (w, t.elapsed()));
                         let failed = w.is_err();
                         if tx.send(w).is_err() || failed {
@@ -321,7 +336,7 @@ impl Aeroxide {
                     std::sync::Arc::new(w)
                 } else {
                     let t = Instant::now();
-                    let w = load_module(&split_path, f, dtype, &device, false)?;
+                    let w = load_module(&split_path, f, dtype, &device, false, fp8_block)?;
                     let d = t.elapsed();
                     self.profile.load += d;
                     self.profile.wait += d;

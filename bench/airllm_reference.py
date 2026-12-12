@@ -1,19 +1,31 @@
 """Run the original AirLLM on a model and print its tokens, timing, peak RSS and last-token logits.
 
     python bench/airllm_reference.py <model path or repo id> "<prompt>" <new tokens> <split dir> [out.json]
+
+With AEROXIDE_REFERENCE=transformers it runs plain transformers instead (the code AirLLM wraps),
+for architectures that AirLLM cannot load with transformers 5 (MoE checkpoints, see ADR-014).
 """
 import json, resource, sys, time
 
+import os
+
 import torch
-from airllm import AutoModel
 
 model_id, prompt, n, split_dir = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 out_path = sys.argv[5] if len(sys.argv) > 5 else None
 torch.manual_seed(0)
 t0 = time.time()
-model = AutoModel.from_pretrained(model_id, device="cpu", dtype=torch.float32,
-                                  layer_shards_saving_path=split_dir, max_seq_len=512,
-                                  clean_memory_per_layer=False)
+if os.environ.get("AEROXIDE_REFERENCE") == "transformers":
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+    model.tokenizer = AutoTokenizer.from_pretrained(model_id)
+else:
+    from airllm import AutoModel
+
+    model = AutoModel.from_pretrained(model_id, device="cpu", dtype=torch.float32,
+                                      layer_shards_saving_path=split_dir, max_seq_len=512,
+                                      clean_memory_per_layer=False)
 t_init = time.time() - t0
 ids = model.tokenizer(prompt, return_tensors="pt").input_ids
 with torch.no_grad():

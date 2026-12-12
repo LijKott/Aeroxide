@@ -22,6 +22,9 @@ pub struct LayerNames {
     pub cpu_resident: Vec<String>,
     /// A substring that marks CPU-resident tables inside other modules.
     pub cpu_resident_marker: Option<String>,
+    /// Decoder layers the model has (`num_hidden_layers`). Checkpoint layers past it, such as
+    /// DeepSeek-V3's multi-token-prediction layer that transformers ignores, are not split.
+    pub max_layers: Option<usize>,
 }
 
 impl Default for LayerNames {
@@ -34,6 +37,7 @@ impl Default for LayerNames {
             resident: Vec::new(),
             cpu_resident: Vec::new(),
             cpu_resident_marker: None,
+            max_layers: None,
         }
     }
 }
@@ -121,7 +125,7 @@ pub fn plan_layers(index: &IndexMap<String, String>, names: &LayerNames) -> Resu
             .ok_or_else(|| Error::Index("list index out of range".to_string()))?;
         ids.insert(py_int(part)?);
     }
-    let n_layers = ids.len();
+    let n_layers = ids.len().min(names.max_layers.unwrap_or(usize::MAX));
 
     let mut layers: Vec<String> = Vec::with_capacity(n_layers + 4);
     layers.push(names.embed.clone());

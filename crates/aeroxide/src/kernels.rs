@@ -13,11 +13,81 @@ pub enum RawDtype {
     BF16,
     F16,
     F32,
+    /// `float8_e4m3fn`, always with block scales (`weight_scale_inv`).
+    F8E4M3,
+}
+
+/// `float8_e4m3fn` -> f32 for every byte: 1 sign, 4 exponent (bias 7), 3 mantissa bits; no
+/// infinities, and `S.1111.111` is NaN.
+fn f8e4m3_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (b, v) in t.iter_mut().enumerate() {
+            let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+            let e = ((b >> 3) & 0xF) as i32;
+            let m = (b & 7) as f32;
+            *v = if e == 0xF && b & 7 == 7 {
+                f32::NAN
+            } else if e == 0 {
+                sign * (m / 8.0) * 2f32.powi(-6)
+            } else {
+                sign * (1.0 + m / 8.0) * 2f32.powi(e - 7)
+            };
+        }
+        t
+    })
+}
+
+/// Per-block scales of a quantized matrix: `scale[i / block[0]][j / block[1]]` multiplies
+/// element `(i, j)`, as transformers' fine-grained FP8 dequantization does (in float32).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockScales<'a> {
+    pub data: &'a [u8],
+    pub block: [usize; 2],
+    pub cols: usize,
+}
+
+/// A weight matrix as it lies in the file: `n` rows of `k` elements.
+#[derive(Clone, Copy, Debug)]
+pub struct Matrix<'a> {
+    pub bytes: &'a [u8],
+    pub dtype: RawDtype,
+    pub n: usize,
+    pub k: usize,
+    pub scales: Option<BlockScales<'a>>,
+}
+
+impl Matrix<'_> {
+    fn row_bytes(&self) -> usize {
+        self.k * self.dtype.size()
+    }
+
+    /// Row `i`, widened to f32 and scaled.
+    #[inline]
+    pub fn decode(&self, i: usize, out: &mut [f32]) {
+        let rb = self.row_bytes();
+        decode_row(self.dtype, &self.bytes[i * rb..(i + 1) * rb], out);
+        if let Some(s) = self.scales {
+            let base = (i / s.block[0]) * s.cols;
+            for (j, o) in out.iter_mut().enumerate() {
+                let at = (base + j / s.block[1]) * 4;
+                let sc = f32::from_le_bytes([
+                    s.data[at],
+                    s.data[at + 1],
+                    s.data[at + 2],
+                    s.data[at + 3],
+                ]);
+                *o *= sc;
+            }
+        }
+    }
 }
 
 impl RawDtype {
     pub fn size(self) -> usize {
         match self {
+            Self::F8E4M3 => 1,
             Self::BF16 | Self::F16 => 2,
             Self::F32 => 4,
         }
@@ -36,6 +106,12 @@ pub fn decode_row(dtype: RawDtype, bytes: &[u8], out: &mut [f32]) {
         RawDtype::F16 => {
             for (o, b) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *o = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+            }
+        }
+        RawDtype::F8E4M3 => {
+            let t = f8e4m3_table();
+            for (o, &b) in out.iter_mut().zip(bytes) {
+                *o = t[b as usize];
             }
         }
         RawDtype::F32 => {
@@ -67,15 +143,15 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Rows of the weight each parallel task takes.
 const ROWS_PER_TASK: usize = 16;
 
-/// `y = x @ W^T`: `x` is `t x k` float32, `W` is `n x k` raw, `y` is `t x n` float32.
-pub fn matmul_wt(x: &[f32], t: usize, k: usize, w: &[u8], dtype: RawDtype, n: usize) -> Vec<f32> {
+/// `y = x @ W^T`: `x` is `t x k` float32, `W` is `n x k`, `y` is `t x n` float32.
+pub fn matmul_wt(x: &[f32], t: usize, w: &Matrix<'_>) -> Vec<f32> {
+    let (n, k) = (w.n, w.k);
     assert_eq!(x.len(), t * k, "matmul_wt: x is not t x k");
     assert_eq!(
-        w.len(),
-        n * k * dtype.size(),
+        w.bytes.len(),
+        n * w.row_bytes(),
         "matmul_wt: weight is not n x k"
     );
-    let row_bytes = k * dtype.size();
     // Each task fills a block of ROWS_PER_TASK outputs for every token: `yt` is `n x t`.
     let mut yt = vec![0f32; n * t];
     yt.par_chunks_mut(ROWS_PER_TASK * t)
@@ -84,8 +160,7 @@ pub fn matmul_wt(x: &[f32], t: usize, k: usize, w: &[u8], dtype: RawDtype, n: us
             let mut row = vec![0f32; k];
             let first = task * ROWS_PER_TASK;
             for (r, out) in block.chunks_mut(t).enumerate() {
-                let i = first + r;
-                decode_row(dtype, &w[i * row_bytes..(i + 1) * row_bytes], &mut row);
+                w.decode(first + r, &mut row);
                 for (tok, o) in out.iter_mut().enumerate() {
                     *o = dot(&x[tok * k..(tok + 1) * k], &row);
                 }
@@ -103,27 +178,26 @@ pub fn matmul_wt(x: &[f32], t: usize, k: usize, w: &[u8], dtype: RawDtype, n: us
     y
 }
 
-/// The whole `n x k` raw matrix, widened to float32 on all cores.
-pub fn decode_matrix(w: &[u8], dtype: RawDtype, n: usize, k: usize) -> Vec<f32> {
-    let row_bytes = k * dtype.size();
-    let mut out = vec![0f32; n * k];
+/// The whole matrix, widened to float32 on all cores.
+pub fn decode_matrix(w: &Matrix<'_>) -> Vec<f32> {
+    let k = w.k;
+    let mut out = vec![0f32; w.n * k];
     out.par_chunks_mut(k * ROWS_PER_TASK)
-        .zip(w.par_chunks(row_bytes * ROWS_PER_TASK))
-        .for_each(|(o, b)| {
-            for (orow, brow) in o.chunks_mut(k).zip(b.chunks(row_bytes)) {
-                decode_row(dtype, brow, orow);
+        .enumerate()
+        .for_each(|(task, o)| {
+            for (r, orow) in o.chunks_mut(k).enumerate() {
+                w.decode(task * ROWS_PER_TASK + r, orow);
             }
         });
     out
 }
 
-/// Rows `ids` of an `n x k` raw table, widened: the embedding lookup.
-pub fn gather_rows(w: &[u8], dtype: RawDtype, k: usize, ids: &[u32]) -> Vec<f32> {
-    let row_bytes = k * dtype.size();
+/// Rows `ids` of the matrix, widened: the embedding lookup.
+pub fn gather_rows(w: &Matrix<'_>, ids: &[u32]) -> Vec<f32> {
+    let k = w.k;
     let mut out = vec![0f32; ids.len() * k];
     for (o, &id) in out.chunks_mut(k).zip(ids) {
-        let i = id as usize;
-        decode_row(dtype, &w[i * row_bytes..(i + 1) * row_bytes], o);
+        w.decode(id as usize, o);
     }
     out
 }
@@ -148,7 +222,14 @@ mod tests {
             .iter()
             .map(|v| half::bf16::from_f32(*v).to_f32())
             .collect();
-        let y = matmul_wt(&x, t, k, &w, RawDtype::BF16, n);
+        let m = Matrix {
+            bytes: &w,
+            dtype: RawDtype::BF16,
+            n,
+            k,
+            scales: None,
+        };
+        let y = matmul_wt(&x, t, &m);
         for tok in 0..t {
             for r in 0..n {
                 let e: f32 = (0..k).map(|j| x[tok * k + j] * wq[r * k + j]).sum();
@@ -160,14 +241,53 @@ mod tests {
     #[test]
     fn gather_widens_rows() {
         let w = bf16_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        assert_eq!(
-            gather_rows(&w, RawDtype::BF16, 2, &[2, 0]),
-            [5.0, 6.0, 1.0, 2.0]
-        );
+        let m = Matrix {
+            bytes: &w,
+            dtype: RawDtype::BF16,
+            n: 3,
+            k: 2,
+            scales: None,
+        };
+        assert_eq!(gather_rows(&m, &[2, 0]), [5.0, 6.0, 1.0, 2.0]);
         let f: Vec<u8> = [1.5f32, -2.0]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        assert_eq!(gather_rows(&f, RawDtype::F32, 1, &[1]), [-2.0]);
+        let m = Matrix {
+            bytes: &f,
+            dtype: RawDtype::F32,
+            n: 2,
+            k: 1,
+            scales: None,
+        };
+        assert_eq!(gather_rows(&m, &[1]), [-2.0]);
+    }
+
+    #[test]
+    fn f8e4m3_decodes_and_scales_by_fixed_blocks() {
+        let t = f8e4m3_table();
+        assert_eq!(t[0x38], 1.0);
+        assert_eq!(t[0x7E], 448.0);
+        assert_eq!(t[0x01], 2f32.powi(-9));
+        assert_eq!(t[0xC0], -2.0);
+        assert!(t[0x7F].is_nan());
+        // 2 x 3 matrix of 1.0 with 1 x 2 blocks: the last block of each row is partial.
+        let scales: Vec<u8> = [2f32, 3.0, 4.0, 5.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let bytes = [0x38u8; 6];
+        let m = Matrix {
+            bytes: &bytes,
+            dtype: RawDtype::F8E4M3,
+            n: 2,
+            k: 3,
+            scales: Some(BlockScales {
+                data: &scales,
+                block: [1, 2],
+                cols: 2,
+            }),
+        };
+        assert_eq!(decode_matrix(&m), [2.0, 2.0, 3.0, 4.0, 4.0, 5.0]);
     }
 }

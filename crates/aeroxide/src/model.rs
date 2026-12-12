@@ -11,9 +11,9 @@ use std::sync::Arc;
 use candle_core::{D, DType, Device, Tensor};
 use memmap2::Mmap;
 
-use crate::config::{Activation, Config};
+use crate::config::{Activation, Config, Mla, Moe, RopeStyle, Router, Shared};
 use crate::error::{Error, Result};
-use crate::kernels::{self, RawDtype};
+use crate::kernels::{self, BlockScales, Matrix, RawDtype};
 
 /// From this many tokens in one pass, widening a matrix and calling GEMM beats the row kernel.
 const GEMM_MIN_TOKENS: usize = 8;
@@ -35,6 +35,8 @@ pub struct Weights {
     pub tensors: HashMap<String, Tensor>,
     pub raw: HashMap<String, RawTensor>,
     pub map: Option<Arc<Mmap>>,
+    /// `quantization_config.weight_block_size` of an FP8 checkpoint.
+    pub fp8_block: Option<[usize; 2]>,
 }
 
 impl Weights {
@@ -59,6 +61,39 @@ impl Weights {
         Some((r, &map[r.start..r.end]))
     }
 
+    /// The raw 2-D weight `name`, with its FP8 block scales when it has them.
+    fn matrix(&self, name: &str) -> Result<Option<Matrix<'_>>> {
+        let Some((r, bytes)) = self.raw(name) else {
+            return Ok(None);
+        };
+        let scales = if r.dtype == RawDtype::F8E4M3 {
+            let sname = format!("{name}_scale_inv");
+            let (sr, sbytes) = self.raw(&sname).ok_or_else(|| self.missing(&sname))?;
+            if sr.dtype != RawDtype::F32 {
+                return Err(Error::Unsupported(format!("{sname} is not float32")));
+            }
+            let block = self.fp8_block.ok_or_else(|| {
+                Error::Unsupported(
+                    "an FP8 weight without quantization_config.weight_block_size".into(),
+                )
+            })?;
+            Some(BlockScales {
+                data: sbytes,
+                block,
+                cols: sr.shape[1],
+            })
+        } else {
+            None
+        };
+        Ok(Some(Matrix {
+            bytes,
+            dtype: r.dtype,
+            n: r.shape[0],
+            k: r.shape[1],
+            scales,
+        }))
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name) || self.raw.contains_key(name)
     }
@@ -74,13 +109,13 @@ impl Weights {
 
     /// `x @ W^T (+ b)` for the weight `name` of shape `(out, in)`.
     pub fn linear(&self, name: &str, x: &Tensor, bias: Option<&str>) -> Result<Tensor> {
-        let y = if let Some((r, bytes)) = self.raw(name) {
-            let (n, k) = (r.shape[0], r.shape[1]);
+        let y = if let Some(m) = self.matrix(name)? {
+            let (n, k) = (m.n, m.k);
             let dims = x.dims().to_vec();
             let t = x.elem_count() / k;
             if t >= GEMM_MIN_TOKENS {
                 // Many tokens at once (the prompt): widen the matrix once and use a real GEMM.
-                let wf = kernels::decode_matrix(bytes, r.dtype, n, k);
+                let wf = kernels::decode_matrix(&m);
                 let wt = Tensor::from_vec(wf, (n, k), x.device())?;
                 let y = x.to_dtype(DType::F32)?.broadcast_matmul(&wt.t()?)?;
                 return Ok(match bias {
@@ -89,7 +124,7 @@ impl Weights {
                 });
             }
             let xs: Vec<f32> = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-            let y = kernels::matmul_wt(&xs, t, k, bytes, r.dtype, n);
+            let y = kernels::matmul_wt(&xs, t, &m);
             let mut out_dims = dims;
             *out_dims.last_mut().ok_or_else(|| self.missing(name))? = n;
             Tensor::from_vec(y, out_dims, x.device())?.to_dtype(x.dtype())?
@@ -111,43 +146,107 @@ impl Weights {
     }
 }
 
-/// The tensors a decoder layer of `cfg` has, without the layer prefix.
-pub fn layer_tensor_names(cfg: &Config) -> Vec<String> {
+/// The tensors decoder layer `index` of `cfg` has, without the layer prefix.
+pub fn layer_tensor_names(cfg: &Config, index: usize) -> Vec<String> {
     let mut names = vec![
         "input_layernorm.weight".to_string(),
         "post_attention_layernorm.weight".to_string(),
     ];
-    for p in ["q", "k", "v", "o"] {
-        names.push(format!("self_attn.{p}_proj.weight"));
-        if cfg.attention_bias || (cfg.qkv_bias && p != "o") {
-            names.push(format!("self_attn.{p}_proj.bias"));
+    let linear = |names: &mut Vec<String>, n: &str, bias: bool| {
+        names.push(format!("{n}.weight"));
+        if bias {
+            names.push(format!("{n}.bias"));
+        }
+    };
+    match &cfg.mla {
+        Some(m) => {
+            if m.q_lora_rank.is_some() {
+                linear(&mut names, "self_attn.q_a_proj", cfg.attention_bias);
+                names.push("self_attn.q_a_layernorm.weight".into());
+                linear(&mut names, "self_attn.q_b_proj", false);
+            } else {
+                linear(&mut names, "self_attn.q_proj", false);
+            }
+            linear(
+                &mut names,
+                "self_attn.kv_a_proj_with_mqa",
+                cfg.attention_bias,
+            );
+            names.push("self_attn.kv_a_layernorm.weight".into());
+            linear(&mut names, "self_attn.kv_b_proj", false);
+            linear(&mut names, "self_attn.o_proj", cfg.attention_bias);
+        }
+        None => {
+            for p in ["q", "k", "v", "o"] {
+                let bias = cfg.attention_bias || (cfg.qkv_bias && p != "o");
+                linear(&mut names, &format!("self_attn.{p}_proj"), bias);
+            }
+            if cfg.qk_norm {
+                names.push("self_attn.q_norm.weight".into());
+                names.push("self_attn.k_norm.weight".into());
+            }
         }
     }
-    for p in ["gate", "up", "down"] {
-        names.push(format!("mlp.{p}_proj.weight"));
-        if cfg.mlp_bias {
-            names.push(format!("mlp.{p}_proj.bias"));
+    match cfg
+        .moe
+        .as_ref()
+        .filter(|m| m.layers.get(index).copied().unwrap_or(false))
+    {
+        Some(m) => {
+            let b = m.block;
+            names.push(format!("{b}.gate.weight"));
+            if matches!(m.router, Router::DeepseekV3 { .. }) {
+                names.push(format!("{b}.gate.e_score_correction_bias"));
+            }
+            for e in 0..m.num_experts {
+                for p in m.proj {
+                    names.push(format!("{b}.experts.{e}.{p}.weight"));
+                }
+            }
+            match m.shared {
+                Shared::None => {}
+                Shared::Gated => {
+                    for p in ["gate", "up", "down"] {
+                        names.push(format!("{b}.shared_expert.{p}_proj.weight"));
+                    }
+                    names.push(format!("{b}.shared_expert_gate.weight"));
+                }
+                Shared::Plain => {
+                    for p in ["gate", "up", "down"] {
+                        linear(
+                            &mut names,
+                            &format!("{b}.shared_experts.{p}_proj"),
+                            cfg.mlp_bias,
+                        );
+                    }
+                }
+            }
         }
-    }
-    if cfg.qk_norm {
-        names.push("self_attn.q_norm.weight".to_string());
-        names.push("self_attn.k_norm.weight".to_string());
+        None => {
+            for p in ["gate", "up", "down"] {
+                linear(&mut names, &format!("mlp.{p}_proj"), cfg.mlp_bias);
+            }
+        }
     }
     names
 }
 
 /// Fail when a layer file lacks a tensor the architecture needs or holds one it does not use:
 /// either means the checkpoint is not the architecture its config names.
-pub fn check_layer(w: &Weights, cfg: &Config) -> Result<()> {
-    let expected = layer_tensor_names(cfg);
+pub fn check_layer(w: &Weights, cfg: &Config, index: usize) -> Result<()> {
+    let expected = layer_tensor_names(cfg, index);
     if let Some(missing) = expected.iter().find(|n| !w.has(n)) {
         return Err(w.missing(missing));
     }
     // Old Llama checkpoints carry the rotary buffer, which transformers recomputes and ignores.
-    if let Some(extra) = w
-        .names()
-        .find(|n| !expected.iter().any(|e| e == n) && !n.ends_with("rotary_emb.inv_freq"))
-    {
+    if let Some(extra) = w.names().find(|n| {
+        let scale_of_expected = n
+            .strip_suffix("_scale_inv")
+            .is_some_and(|base| expected.iter().any(|e| e == base));
+        !expected.iter().any(|e| e == n)
+            && !n.ends_with("rotary_emb.inv_freq")
+            && !scale_of_expected
+    }) {
         return Err(Error::Checkpoint {
             path: w.module.clone().into(),
             message: format!(
@@ -180,12 +279,14 @@ pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
 /// cos/sin tables for positions `start..start+len`, each `(len, head_dim)` like transformers.
 pub struct Rope {
     inv_freq: Vec<f32>,
+    scaling: f32,
 }
 
 impl Rope {
     pub fn new(cfg: &Config) -> Self {
         Self {
             inv_freq: cfg.inv_freq(),
+            scaling: cfg.rope_attention_scaling,
         }
     }
 
@@ -202,8 +303,8 @@ impl Rope {
         for p in start..start + len {
             for &f in &self.inv_freq {
                 let a = p as f32 * f;
-                cos.push(a.cos());
-                sin.push(a.sin());
+                cos.push(a.cos() * self.scaling);
+                sin.push(a.sin() * self.scaling);
             }
         }
         let cos = Tensor::from_vec(cos, (len, half), dev)?.to_dtype(dtype)?;
@@ -272,6 +373,336 @@ fn causal_mask(
     Ok(Tensor::from_vec(m, (q_len, kv_len), dev)?.to_dtype(dtype)?)
 }
 
+fn rotate(x: &Tensor, cos: &Tensor, sin: &Tensor, style: RopeStyle) -> Result<Tensor> {
+    let x = x.contiguous()?;
+    Ok(match style {
+        RopeStyle::Half => candle_nn::rotary_emb::rope(&x, cos, sin)?,
+        // Both rotate pairs (2i, 2i+1); V3 lays its output out as [evens, odds], which changes
+        // nothing a dot product between equally rotated queries and keys can see.
+        RopeStyle::Interleave | RopeStyle::Complex => candle_nn::rotary_emb::rope_i(&x, cos, sin)?,
+    })
+}
+
+/// `softmax(q k^T * scale + mask) v` over the cached and new positions.
+fn attend(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64, mask: &Tensor) -> Result<Tensor> {
+    let scores = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
+    let scores = scores.broadcast_add(mask)?;
+    let probs =
+        candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(q.dtype())?;
+    Ok(probs.matmul(&v.contiguous()?)?)
+}
+
+/// Standard grouped-query attention (Llama, Mistral, Qwen).
+fn attention(
+    w: &Weights,
+    cfg: &Config,
+    index: usize,
+    h: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    cache: &mut KvCache,
+) -> Result<Tensor> {
+    let (b, t, _) = h.dims3()?;
+    let (nh, nkv, hd) = (
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    );
+    let eps = cfg.rms_norm_eps;
+    let qkv_bias = |p: &'static str| (cfg.attention_bias || cfg.qkv_bias).then_some(p);
+    let q = w.linear(
+        "self_attn.q_proj.weight",
+        h,
+        qkv_bias("self_attn.q_proj.bias"),
+    )?;
+    let k = w.linear(
+        "self_attn.k_proj.weight",
+        h,
+        qkv_bias("self_attn.k_proj.bias"),
+    )?;
+    let v = w.linear(
+        "self_attn.v_proj.weight",
+        h,
+        qkv_bias("self_attn.v_proj.bias"),
+    )?;
+    let mut q = q.reshape((b, t, nh, hd))?;
+    let mut k = k.reshape((b, t, nkv, hd))?;
+    if cfg.qk_norm {
+        q = rms_norm(&q, w.get("self_attn.q_norm.weight")?, eps)?;
+        k = rms_norm(&k, w.get("self_attn.k_norm.weight")?, eps)?;
+    }
+    let q = rotate(&q.transpose(1, 2)?, cos, sin, cfg.rope_style)?;
+    let k = rotate(&k.transpose(1, 2)?, cos, sin, cfg.rope_style)?;
+    let v = v.reshape((b, t, nkv, hd))?.transpose(1, 2)?.contiguous()?;
+
+    let past = cache.len();
+    let (k, v) = cache.append(k, v)?;
+    let k = repeat_kv(k, nh / nkv)?;
+    let v = repeat_kv(v, nh / nkv)?;
+    let window = cfg.layer_windows.get(index).copied().flatten();
+    let mask = causal_mask(t, past, window, q.dtype(), h.device())?;
+    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask)?;
+    let attn = attn.transpose(1, 2)?.reshape((b, t, nh * hd))?;
+    let o_bias = cfg.attention_bias.then_some("self_attn.o_proj.bias");
+    w.linear("self_attn.o_proj.weight", &attn, o_bias)
+}
+
+/// DeepSeek's multi-head latent attention. The cache keeps the expanded keys and values.
+fn mla_attention(
+    w: &Weights,
+    cfg: &Config,
+    m: &Mla,
+    h: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    cache: &mut KvCache,
+) -> Result<Tensor> {
+    let (b, t, _) = h.dims3()?;
+    let nh = cfg.num_attention_heads;
+    let (nope, rope, vd) = (m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim);
+    let eps = cfg.rms_norm_eps;
+    let bias = |p: &'static str| cfg.attention_bias.then_some(p);
+    let q = match m.q_lora_rank {
+        Some(_) => {
+            let qa = w.linear(
+                "self_attn.q_a_proj.weight",
+                h,
+                bias("self_attn.q_a_proj.bias"),
+            )?;
+            let qa = rms_norm(&qa, w.get("self_attn.q_a_layernorm.weight")?, eps)?;
+            w.linear("self_attn.q_b_proj.weight", &qa, None)?
+        }
+        None => w.linear("self_attn.q_proj.weight", h, None)?,
+    };
+    let q = q.reshape((b, t, nh, nope + rope))?.transpose(1, 2)?;
+    let q_pass = q.narrow(3, 0, nope)?;
+    let q_rot = rotate(&q.narrow(3, nope, rope)?, cos, sin, cfg.rope_style)?;
+
+    let ckv = w.linear(
+        "self_attn.kv_a_proj_with_mqa.weight",
+        h,
+        bias("self_attn.kv_a_proj_with_mqa.bias"),
+    )?;
+    let kv_nope = rms_norm(
+        &ckv.narrow(2, 0, m.kv_lora_rank)?,
+        w.get("self_attn.kv_a_layernorm.weight")?,
+        eps,
+    )?;
+    let k_rot = ckv
+        .narrow(2, m.kv_lora_rank, rope)?
+        .reshape((b, 1, t, rope))?;
+    let k_rot = rotate(&k_rot, cos, sin, cfg.rope_style)?;
+    let kv = w.linear("self_attn.kv_b_proj.weight", &kv_nope, None)?;
+    let kv = kv.reshape((b, t, nh, nope + vd))?.transpose(1, 2)?;
+    let k_nope = kv.narrow(3, 0, nope)?;
+    let v = kv.narrow(3, nope, vd)?.contiguous()?;
+    let k = Tensor::cat(&[&k_nope, &k_rot.expand((b, nh, t, rope))?], 3)?.contiguous()?;
+    let q = Tensor::cat(&[&q_pass, &q_rot], 3)?.contiguous()?;
+
+    let past = cache.len();
+    let (k, v) = cache.append(k, v)?;
+    let mask = causal_mask(t, past, None, q.dtype(), h.device())?;
+    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask)?;
+    let attn = attn.transpose(1, 2)?.reshape((b, t, nh * vd))?;
+    w.linear(
+        "self_attn.o_proj.weight",
+        &attn,
+        bias("self_attn.o_proj.bias"),
+    )
+}
+
+/// A gated MLP `down(act(gate(x)) * up(x))` whose projections are named `{prefix}.{proj}`.
+fn gated_mlp(
+    w: &Weights,
+    cfg: &Config,
+    prefix: &str,
+    proj: [&str; 3],
+    x: &Tensor,
+    bias: bool,
+) -> Result<Tensor> {
+    let n = |p: &str, s: &str| format!("{prefix}.{p}.{s}");
+    let b = |p: &str| bias.then(|| n(p, "bias"));
+    let gate = w.linear(&n(proj[0], "weight"), x, b(proj[0]).as_deref())?;
+    let up = w.linear(&n(proj[1], "weight"), x, b(proj[1]).as_deref())?;
+    let act = activation(&gate, cfg.hidden_act)?;
+    w.linear(&n(proj[2], "weight"), &(act * up)?, b(proj[2]).as_deref())
+}
+
+/// Indexes of the `k` largest `scores`, largest first, the lower index first on a tie.
+fn top_k(scores: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..scores.len()).collect();
+    idx.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    idx.truncate(k);
+    idx
+}
+
+/// The experts and weights one token is routed to.
+fn route(router: &Router, logits: &[f32], bias: Option<&[f32]>, top: usize) -> Vec<(usize, f32)> {
+    let softmax = |l: &[f32]| -> Vec<f32> {
+        let max = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let e: Vec<f32> = l.iter().map(|x| (x - max).exp()).collect();
+        let s: f32 = e.iter().sum();
+        e.into_iter().map(|x| x / s).collect()
+    };
+    let n = logits.len();
+    match *router {
+        Router::Softmax { norm_topk_prob } => {
+            let p = softmax(logits);
+            let idx = top_k(&p, top);
+            let sum: f32 = idx.iter().map(|&i| p[i]).sum();
+            idx.into_iter()
+                .map(|i| (i, if norm_topk_prob { p[i] / sum } else { p[i] }))
+                .collect()
+        }
+        Router::DeepseekV2 {
+            group_limited,
+            n_group,
+            topk_group,
+            scaling,
+        } => {
+            let mut p = softmax(logits);
+            if group_limited {
+                let per = n / n_group;
+                let group_max: Vec<f32> = (0..n_group)
+                    .map(|g| {
+                        p[g * per..(g + 1) * per]
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max)
+                    })
+                    .collect();
+                let keep = top_k(&group_max, topk_group);
+                for (i, s) in p.iter_mut().enumerate() {
+                    if !keep.contains(&(i / per)) {
+                        *s = 0.0;
+                    }
+                }
+            }
+            top_k(&p, top)
+                .into_iter()
+                .map(|i| (i, p[i] * scaling))
+                .collect()
+        }
+        Router::DeepseekV3 {
+            n_group,
+            topk_group,
+            norm_topk_prob,
+            scaling,
+        } => {
+            let scores: Vec<f32> = logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect();
+            let mut choice: Vec<f32> = match bias {
+                Some(b) => scores.iter().zip(b).map(|(s, b)| s + b).collect(),
+                None => scores.clone(),
+            };
+            let per = n / n_group;
+            let group_scores: Vec<f32> = (0..n_group)
+                .map(|g| {
+                    let best = top_k(&choice[g * per..(g + 1) * per], 2);
+                    best.iter().map(|&i| choice[g * per + i]).sum()
+                })
+                .collect();
+            let keep = top_k(&group_scores, topk_group);
+            for (i, c) in choice.iter_mut().enumerate() {
+                if !keep.contains(&(i / per)) {
+                    *c = f32::NEG_INFINITY;
+                }
+            }
+            let idx = top_k(&choice, top);
+            let mut weights: Vec<f32> = idx.iter().map(|&i| scores[i]).collect();
+            if norm_topk_prob {
+                let d: f32 = weights.iter().sum::<f32>() + 1e-20;
+                weights.iter_mut().for_each(|x| *x /= d);
+            }
+            idx.into_iter()
+                .zip(weights)
+                .map(|(i, x)| (i, x * scaling))
+                .collect()
+        }
+    }
+}
+
+/// A mixture-of-experts block: each token runs through its routed experts only, so only those
+/// experts' pages are read from the layer file.
+fn moe_block(w: &Weights, cfg: &Config, m: &Moe, x: &Tensor) -> Result<Tensor> {
+    let (b, t, hidden) = x.dims3()?;
+    let flat = x.reshape((b * t, hidden))?;
+    let bk = m.block;
+    let logits: Vec<Vec<f32>> = w
+        .linear(
+            &format!("{bk}.gate.weight"),
+            &flat.to_dtype(DType::F32)?,
+            None,
+        )?
+        .to_dtype(DType::F32)?
+        .to_vec2()?;
+    let bias: Option<Vec<f32>> = match m.router {
+        Router::DeepseekV3 { .. } => Some(
+            w.get(&format!("{bk}.gate.e_score_correction_bias"))?
+                .to_dtype(DType::F32)?
+                .to_vec1()?,
+        ),
+        _ => None,
+    };
+    // Tokens of each expert, with their weight, in token order.
+    let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); m.num_experts];
+    for (tok, l) in logits.iter().enumerate() {
+        for (e, wt) in route(&m.router, l, bias.as_deref(), m.top_k) {
+            per_expert[e].push((tok, wt));
+        }
+    }
+    let mut out = vec![0f32; b * t * hidden];
+    for (e, toks) in per_expert.iter().enumerate() {
+        if toks.is_empty() {
+            continue;
+        }
+        let ids = Tensor::new(
+            toks.iter().map(|(i, _)| *i as u32).collect::<Vec<_>>(),
+            x.device(),
+        )?;
+        let xs = flat.index_select(&ids, 0)?.unsqueeze(0)?;
+        let y = gated_mlp(w, cfg, &format!("{bk}.experts.{e}"), m.proj, &xs, false)?;
+        let y: Vec<Vec<f32>> = y.squeeze(0)?.to_dtype(DType::F32)?.to_vec2()?;
+        for ((tok, wt), row) in toks.iter().zip(y) {
+            let o = &mut out[tok * hidden..(tok + 1) * hidden];
+            for (o, v) in o.iter_mut().zip(row) {
+                *o += v * wt;
+            }
+        }
+    }
+    let mut y = Tensor::from_vec(out, (b, t, hidden), x.device())?.to_dtype(x.dtype())?;
+    match m.shared {
+        Shared::None => {}
+        Shared::Gated => {
+            let s = gated_mlp(
+                w,
+                cfg,
+                &format!("{bk}.shared_expert"),
+                ["gate_proj", "up_proj", "down_proj"],
+                x,
+                false,
+            )?;
+            let g = candle_nn::ops::sigmoid(&w.linear(
+                &format!("{bk}.shared_expert_gate.weight"),
+                x,
+                None,
+            )?)?;
+            y = (y + s.broadcast_mul(&g)?)?;
+        }
+        Shared::Plain => {
+            let s = gated_mlp(
+                w,
+                cfg,
+                &format!("{bk}.shared_experts"),
+                ["gate_proj", "up_proj", "down_proj"],
+                x,
+                cfg.mlp_bias,
+            )?;
+            y = (y + s)?;
+        }
+    }
+    Ok(y)
+}
+
 /// One decoder layer. `x` is `(batch, seq, hidden)`.
 pub fn decoder_layer(
     w: &Weights,
@@ -282,87 +713,43 @@ pub fn decoder_layer(
     sin: &Tensor,
     cache: &mut KvCache,
 ) -> Result<Tensor> {
-    let (b, t, _) = x.dims3()?;
-    let (nh, nkv, hd) = (
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-    );
     let eps = cfg.rms_norm_eps;
-    check_layer(w, cfg)?;
-    let qkv_bias = |p: &'static str| -> Option<&'static str> {
-        (cfg.attention_bias || cfg.qkv_bias).then_some(p)
-    };
-    let mlp_bias = |p: &'static str| cfg.mlp_bias.then_some(p);
-
+    check_layer(w, cfg, index)?;
     let h = rms_norm(x, w.get("input_layernorm.weight")?, eps)?;
-    let q = w.linear(
-        "self_attn.q_proj.weight",
-        &h,
-        qkv_bias("self_attn.q_proj.bias"),
-    )?;
-    let k = w.linear(
-        "self_attn.k_proj.weight",
-        &h,
-        qkv_bias("self_attn.k_proj.bias"),
-    )?;
-    let v = w.linear(
-        "self_attn.v_proj.weight",
-        &h,
-        qkv_bias("self_attn.v_proj.bias"),
-    )?;
-    let mut q = q.reshape((b, t, nh, hd))?;
-    let mut k = k.reshape((b, t, nkv, hd))?;
-    if cfg.qk_norm {
-        q = rms_norm(&q, w.get("self_attn.q_norm.weight")?, eps)?;
-        k = rms_norm(&k, w.get("self_attn.k_norm.weight")?, eps)?;
-    }
-    let q = q.transpose(1, 2)?.contiguous()?;
-    let k = k.transpose(1, 2)?.contiguous()?;
-    let v = v.reshape((b, t, nkv, hd))?.transpose(1, 2)?.contiguous()?;
-    let q = candle_nn::rotary_emb::rope(&q, cos, sin)?;
-    let k = candle_nn::rotary_emb::rope(&k, cos, sin)?;
-
-    let past = cache.len();
-    let (k, v) = cache.append(k, v)?;
-    let k = repeat_kv(k, nh / nkv)?;
-    let v = repeat_kv(v, nh / nkv)?;
-
-    let scale = 1.0 / (hd as f64).sqrt();
-    let scores = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
-    let window = cfg.layer_windows.get(index).copied().flatten();
-    let mask = causal_mask(t, past, window, scores.dtype(), x.device())?;
-    let scores = scores.broadcast_add(&mask)?;
-    let probs =
-        candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(q.dtype())?;
-    let attn = probs.matmul(&v.contiguous()?)?;
-    let attn = attn.transpose(1, 2)?.reshape((b, t, nh * hd))?;
-    let o_bias = cfg.attention_bias.then_some("self_attn.o_proj.bias");
-    let o = w.linear("self_attn.o_proj.weight", &attn, o_bias)?;
+    let o = match &cfg.mla {
+        Some(m) => mla_attention(w, cfg, m, &h, cos, sin, cache)?,
+        None => attention(w, cfg, index, &h, cos, sin, cache)?,
+    };
     let x = (x + o)?;
-
     let h = rms_norm(&x, w.get("post_attention_layernorm.weight")?, eps)?;
-    let gate = w.linear("mlp.gate_proj.weight", &h, mlp_bias("mlp.gate_proj.bias"))?;
-    let up = w.linear("mlp.up_proj.weight", &h, mlp_bias("mlp.up_proj.bias"))?;
-    let act = activation(&gate, cfg.hidden_act)?;
-    let mlp = w.linear(
-        "mlp.down_proj.weight",
-        &(act * up)?,
-        mlp_bias("mlp.down_proj.bias"),
-    )?;
+    let mlp = match cfg
+        .moe
+        .as_ref()
+        .filter(|m| m.layers.get(index).copied().unwrap_or(false))
+    {
+        Some(m) => moe_block(w, cfg, m, &h)?,
+        None => gated_mlp(
+            w,
+            cfg,
+            "mlp",
+            ["gate_proj", "up_proj", "down_proj"],
+            &h,
+            cfg.mlp_bias,
+        )?,
+    };
     Ok((x + mlp)?)
 }
 
 /// `embed_tokens`: ids -> `(1, seq, hidden)`.
 pub fn embed(w: &Weights, ids: &[u32], dtype: DType, dev: &Device) -> Result<Tensor> {
-    if let Some((r, bytes)) = w.raw("weight") {
-        let k = r.shape[1];
-        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= r.shape[0]) {
+    if let Some(m) = w.matrix("weight")? {
+        let k = m.k;
+        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= m.n) {
             return Err(Error::Index(format!(
                 "token id {bad} is out of the vocabulary"
             )));
         }
-        let rows = kernels::gather_rows(bytes, r.dtype, k, ids);
+        let rows = kernels::gather_rows(&m, ids);
         return Ok(Tensor::from_vec(rows, (1, ids.len(), k), dev)?.to_dtype(dtype)?);
     }
     let table = w.get("weight")?;
