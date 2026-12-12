@@ -138,3 +138,17 @@ re-implementation of its published attention, which is weaker evidence. Variants
 told apart by reading `modeling_baichuan.py` as text (`_gen_alibi_mask`, `class NormHead`).
 Consequences: nothing here ran the labs' own code; if it differs from what it publishes, these
 checks would not see it.
+
+## ADR-018: AirLLM's 4/8-bit compression, byte for byte
+Status: accepted (2026-12-12)
+Context: AirLLM compresses with bitsandbytes on CUDA only (`v.cuda()`), so it cannot run here.
+Decision: `split --compression 4bit|8bit` writes AirLLM's file layout (`splitted_model.4bit`, codes
+plus `.4bit.absmax/.quant_map/.quant_state.bitsandbytes__nf4` or `.8bit.absmax/.code`) with the
+values bitsandbytes 0.51 computes on the CPU: NF4 as its reference kernel does; 8-bit through its CPU
+lookup table (`build_quantize_lut` / `norm_to_lut_index` in csrc/cpu_ops.cpp), which is not always
+the nearest code. The kernels decode the codes in place, `code[q] * absmax` rounded to the original
+dtype (NF4) or float16 (8-bit), as AirLLM's `uncompress_layer_state_dict` does.
+`bench/check_compression.py` requires every written tensor to equal bitsandbytes' (0 of 797 differ
+for Qwen2.5-0.5B 4-bit, 0 of 628 for 8-bit) and builds the dequantized reference for parity.
+Consequences: bitsandbytes' CUDA kernels may pick other codes than its CPU ones at bucket edges; a
+split written by AirLLM on a GPU still loads, with the codes it holds.

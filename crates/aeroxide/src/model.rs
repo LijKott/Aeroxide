@@ -13,7 +13,7 @@ use memmap2::Mmap;
 
 use crate::config::{Activation, Config, Mla, MlpNames, Moe, Qkv, RopeStyle, Router, Shared};
 use crate::error::{Error, Result};
-use crate::kernels::{self, BlockScales, Matrix, RawDtype};
+use crate::kernels::{self, BlockScales, Matrix, Quantized, RawDtype};
 
 /// From this many tokens in one pass, widening a matrix and calling GEMM beats the row kernel.
 const GEMM_MIN_TOKENS: usize = 8;
@@ -25,6 +25,19 @@ pub struct RawTensor {
     pub shape: Vec<usize>,
     pub start: usize,
     pub end: usize,
+    /// AirLLM 4/8-bit codes: the dequantization of this weight.
+    pub quant: Option<QuantMeta>,
+}
+
+/// How to dequantize an AirLLM-compressed weight; its absmax is the raw tensor
+/// `{name}.{tag}.absmax`.
+#[derive(Clone, Debug)]
+pub struct QuantMeta {
+    pub tag: &'static str,
+    pub code: Vec<f32>,
+    pub nibbles: bool,
+    pub blocksize: usize,
+    pub round: crate::quant::Round,
 }
 
 /// The tensors of one module, keyed by their name without the module prefix. On the CPU the
@@ -85,12 +98,27 @@ impl Weights {
         } else {
             None
         };
+        let quant = match &r.quant {
+            Some(q) => {
+                let aname = format!("{name}.{}.absmax", q.tag);
+                let (_, absmax) = self.raw(&aname).ok_or_else(|| self.missing(&aname))?;
+                Some(Quantized {
+                    code: &q.code,
+                    nibbles: q.nibbles,
+                    absmax,
+                    blocksize: q.blocksize,
+                    round: q.round,
+                })
+            }
+            None => None,
+        };
         Ok(Some(Matrix {
             bytes,
             dtype: r.dtype,
             n: r.shape[0],
             k: r.shape[1],
             scales,
+            quant,
         }))
     }
 
@@ -260,9 +288,14 @@ pub fn check_layer(w: &Weights, cfg: &Config, index: usize) -> Result<()> {
         let scale_of_expected = n
             .strip_suffix("_scale_inv")
             .is_some_and(|base| expected.iter().any(|e| e == base));
+        let quant_of_expected = [".4bit.", ".8bit."].iter().any(|tag| {
+            n.split_once(tag)
+                .is_some_and(|(base, _)| expected.iter().any(|e| e == base))
+        });
         !expected.iter().any(|e| e == n)
             && !n.ends_with("rotary_emb.inv_freq")
             && !scale_of_expected
+            && !quant_of_expected
     }) {
         return Err(Error::Checkpoint {
             path: w.module.clone().into(),

@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--reference", choices=["airllm", "transformers", "alibi"], default="airllm",
                     help="what to compare against (transformers for models AirLLM cannot load, ADR-014)")
     ap.add_argument("--out", default=str(HERE / "RESULTS.md"))
+    ap.add_argument("--aeroxide-arg", action="append", default=[],
+                    help="extra argument for aeroxide generate/logits/split, e.g. --aeroxide-arg=--compression=4bit")
     ap.add_argument("--keep-splits", action="store_true", help="keep each model's split copies")
     ap.add_argument("--repeat", type=int, default=1, help="time each run this many times, keep the fastest")
     args = ap.parse_args()
@@ -64,7 +66,8 @@ def main():
         ref_path = ref_model or path
         tag = model.replace("/", "--").replace(os.sep, "--")
         # Split once with each tool before timing, so no measurement includes the split.
-        subprocess.run([args.aeroxide, "split", path, "--split-dir", str(work / f"{tag}-aeroxide")],
+        subprocess.run([args.aeroxide, "split", path, "--split-dir", str(work / f"{tag}-aeroxide"),
+                        *args.aeroxide_arg],
                        check=True, capture_output=True)
         run([args.python, *ref_script, ref_path, PROMPTS[0], "1",
              str(work / f"{tag}-airllm")])
@@ -75,10 +78,10 @@ def main():
             ref = min((run(ref_cmd) for _ in range(args.repeat)), key=lambda r: r["generate_s"])
             ref_scores = json.load(open(ref_json))["first_logits"]
             ax_cmd = [args.aeroxide, "generate", path, "--split-dir", str(work / f"{tag}-aeroxide"),
-                      "-p", prompt, "-n", str(args.new_tokens), "--json"]
+                      "-p", prompt, "-n", str(args.new_tokens), "--json", *args.aeroxide_arg]
             ax = min((run(ax_cmd) for _ in range(args.repeat)), key=lambda r: r["generate_s"])
             lg = run([args.aeroxide, "logits", path, "--split-dir", str(work / f"{tag}-aeroxide"),
-                      "-p", prompt])
+                      "-p", prompt, *args.aeroxide_arg])
             ax_scores = [float("-inf") if a is None else a for a in lg["scores"]]
             inf_mismatch = any(math.isinf(a) != math.isinf(b) for a, b in zip(ax_scores, ref_scores))
             diff = math.inf if inf_mismatch else max(

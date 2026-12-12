@@ -48,6 +48,33 @@ pub struct BlockScales<'a> {
     pub cols: usize,
 }
 
+/// AirLLM 4/8-bit codes: element `e` of the flattened matrix is `code[q_e] * absmax[e / blocksize]`,
+/// rounded to `round`. `nibbles` packs two codes per byte, the first in the high nibble.
+#[derive(Clone, Copy, Debug)]
+pub struct Quantized<'a> {
+    pub code: &'a [f32],
+    pub nibbles: bool,
+    pub absmax: &'a [u8],
+    pub blocksize: usize,
+    pub round: crate::quant::Round,
+}
+
+/// Per-thread state of quantized decoding: the value table of the last block.
+#[derive(Clone)]
+pub struct Scratch {
+    block: Option<usize>,
+    table: [f32; 256],
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            block: None,
+            table: [0.0; 256],
+        }
+    }
+}
+
 /// A weight matrix as it lies in the file: `n` rows of `k` elements.
 #[derive(Clone, Copy, Debug)]
 pub struct Matrix<'a> {
@@ -56,6 +83,8 @@ pub struct Matrix<'a> {
     pub n: usize,
     pub k: usize,
     pub scales: Option<BlockScales<'a>>,
+    /// When set, `bytes` holds codes and `dtype` is ignored.
+    pub quant: Option<Quantized<'a>>,
 }
 
 impl Matrix<'_> {
@@ -66,6 +95,64 @@ impl Matrix<'_> {
     /// Row `i`, widened to f32 and scaled.
     #[inline]
     pub fn decode(&self, i: usize, out: &mut [f32]) {
+        self.decode_with(i, out, &mut Scratch::default());
+    }
+
+    /// `decode`, reusing the value table of the last block across rows that share it.
+    #[inline]
+    pub fn decode_with(&self, i: usize, out: &mut [f32], scratch: &mut Scratch) {
+        if let Some(q) = self.quant {
+            // Each block has only `code.len()` distinct values: build them once per block (already
+            // rounded), then each element is a table lookup.
+            let codes = q.code.len();
+            let start = i * self.k;
+            let end = start + self.k;
+            let mut e = start;
+            while e < end {
+                let block = e / q.blocksize;
+                let block_end = ((block + 1) * q.blocksize).min(end);
+                if scratch.block != Some(block) {
+                    let at = block * 4;
+                    let am = f32::from_le_bytes([
+                        q.absmax[at],
+                        q.absmax[at + 1],
+                        q.absmax[at + 2],
+                        q.absmax[at + 3],
+                    ]);
+                    for (t, c) in scratch.table[..codes].iter_mut().zip(q.code) {
+                        *t = q.round.apply(c * am);
+                    }
+                    scratch.block = Some(block);
+                }
+                let table = &scratch.table;
+                let o = &mut out[e - start..block_end - start];
+                if q.nibbles {
+                    let mut j = 0;
+                    let mut x = e;
+                    if x % 2 == 1 {
+                        o[0] = table[(self.bytes[x / 2] & 0xF) as usize];
+                        j = 1;
+                        x += 1;
+                    }
+                    while j + 1 < o.len() {
+                        let byte = self.bytes[x / 2];
+                        o[j] = table[(byte >> 4) as usize];
+                        o[j + 1] = table[(byte & 0xF) as usize];
+                        j += 2;
+                        x += 2;
+                    }
+                    if j < o.len() {
+                        o[j] = table[(self.bytes[x / 2] >> 4) as usize];
+                    }
+                } else {
+                    for (v, &c) in o.iter_mut().zip(&self.bytes[e..block_end]) {
+                        *v = table[c as usize];
+                    }
+                }
+                e = block_end;
+            }
+            return;
+        }
         let rb = self.row_bytes();
         decode_row(self.dtype, &self.bytes[i * rb..(i + 1) * rb], out);
         if let Some(s) = self.scales {
@@ -147,20 +234,23 @@ const ROWS_PER_TASK: usize = 16;
 pub fn matmul_wt(x: &[f32], t: usize, w: &Matrix<'_>) -> Vec<f32> {
     let (n, k) = (w.n, w.k);
     assert_eq!(x.len(), t * k, "matmul_wt: x is not t x k");
-    assert_eq!(
-        w.bytes.len(),
-        n * w.row_bytes(),
-        "matmul_wt: weight is not n x k"
-    );
+    if w.quant.is_none() {
+        assert_eq!(
+            w.bytes.len(),
+            n * w.row_bytes(),
+            "matmul_wt: weight is not n x k"
+        );
+    }
     // Each task fills a block of ROWS_PER_TASK outputs for every token: `yt` is `n x t`.
     let mut yt = vec![0f32; n * t];
     yt.par_chunks_mut(ROWS_PER_TASK * t)
         .enumerate()
         .for_each(|(task, block)| {
             let mut row = vec![0f32; k];
+            let mut scratch = Scratch::default();
             let first = task * ROWS_PER_TASK;
             for (r, out) in block.chunks_mut(t).enumerate() {
-                w.decode(first + r, &mut row);
+                w.decode_with(first + r, &mut row, &mut scratch);
                 for (tok, o) in out.iter_mut().enumerate() {
                     *o = dot(&x[tok * k..(tok + 1) * k], &row);
                 }
@@ -185,8 +275,9 @@ pub fn decode_matrix(w: &Matrix<'_>) -> Vec<f32> {
     out.par_chunks_mut(k * ROWS_PER_TASK)
         .enumerate()
         .for_each(|(task, o)| {
+            let mut scratch = Scratch::default();
             for (r, orow) in o.chunks_mut(k).enumerate() {
-                w.decode(task * ROWS_PER_TASK + r, orow);
+                w.decode_with(task * ROWS_PER_TASK + r, orow, &mut scratch);
             }
         });
     out
@@ -228,6 +319,7 @@ mod tests {
             n,
             k,
             scales: None,
+            quant: None,
         };
         let y = matmul_wt(&x, t, &m);
         for tok in 0..t {
@@ -247,6 +339,7 @@ mod tests {
             n: 3,
             k: 2,
             scales: None,
+            quant: None,
         };
         assert_eq!(gather_rows(&m, &[2, 0]), [5.0, 6.0, 1.0, 2.0]);
         let f: Vec<u8> = [1.5f32, -2.0]
@@ -259,6 +352,7 @@ mod tests {
             n: 2,
             k: 1,
             scales: None,
+            quant: None,
         };
         assert_eq!(gather_rows(&m, &[1]), [-2.0]);
     }
@@ -287,6 +381,7 @@ mod tests {
                 block: [1, 2],
                 cols: 2,
             }),
+            quant: None,
         };
         assert_eq!(decode_matrix(&m), [2.0, 2.0, 3.0, 4.0, 4.0, 5.0]);
     }

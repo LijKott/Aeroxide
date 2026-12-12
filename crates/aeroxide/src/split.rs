@@ -18,13 +18,24 @@ use memmap2::Mmap;
 use safetensors::SafeTensors;
 
 use crate::error::{Error, IoContext, Result};
+use crate::kernels::RawDtype;
 use crate::plan::{LayerNames, layer_owner, passthrough, plan_layers};
+use crate::quant::{self, Compression, Round};
+use safetensors::{Dtype, tensor::TensorView};
 
 pub const SPLIT_DIR: &str = "splitted_model";
 
-/// Where the per-module files go.
-pub fn saving_path(checkpoint: &Path, saving_root: Option<&Path>) -> PathBuf {
-    saving_root.unwrap_or(checkpoint).join(SPLIT_DIR)
+/// Where the per-module files go: `splitted_model`, or `splitted_model.4bit` / `.8bit`.
+pub fn saving_path(
+    checkpoint: &Path,
+    saving_root: Option<&Path>,
+    compression: Option<Compression>,
+) -> PathBuf {
+    let dir = match compression {
+        Some(c) => format!("{SPLIT_DIR}.{}", c.tag()),
+        None => SPLIT_DIR.to_string(),
+    };
+    saving_root.unwrap_or(checkpoint).join(dir)
 }
 
 /// The file of one module: `model.layers.3.` -> `model.layers.3.safetensors`.
@@ -123,9 +134,22 @@ fn dir_entries_size(dir: &Path) -> u64 {
 }
 
 /// `check_space`: fail before writing when the split would not fit.
-pub fn check_space(checkpoint: &Path, saving_root: Option<&Path>) -> Result<()> {
+pub fn check_space(
+    checkpoint: &Path,
+    saving_root: Option<&Path>,
+    compression: Option<Compression>,
+) -> Result<()> {
     let total = dir_entries_size(checkpoint);
-    let existing = saving_root.map_or(0, |r| dir_entries_size(&r.join(SPLIT_DIR)));
+    // NF4 shards are about 0.2813 of a 16-bit checkpoint, 8-bit ones half.
+    let total = match compression {
+        Some(Compression::Bits4) => (total as f64 * 0.2813) as u64,
+        Some(Compression::Bits8) => total / 2,
+        None => total,
+    };
+    let existing = saving_root.map_or(0, |r| {
+        let dir = saving_path(r, None, compression);
+        dir_entries_size(&dir)
+    });
     let target = saving_root.unwrap_or(checkpoint);
     let free = fs4::available_space(target).at(target)?;
     if free + existing < total {
@@ -205,8 +229,9 @@ pub fn split_and_save_layers(
     checkpoint: &Path,
     saving_root: Option<&Path>,
     names: &LayerNames,
+    compression: Option<Compression>,
 ) -> Result<SplitReport> {
-    let saving = saving_path(checkpoint, saving_root);
+    let saving = saving_path(checkpoint, saving_root, compression);
     let index = read_index(checkpoint)?;
     let layers = plan_layers(&index, names)?;
     let mut report = SplitReport {
@@ -226,10 +251,15 @@ pub fn split_and_save_layers(
         ));
     }
 
-    let links = passthrough(&index, &layers);
+    // A compressed split rewrites every module; only an uncompressed one can link shards.
+    let links = if compression.is_none() {
+        passthrough(&index, &layers)
+    } else {
+        IndexMap::new()
+    };
     std::fs::create_dir_all(&saving).at(&saving)?;
     if links.len() < layers.len() {
-        check_space(checkpoint, saving_root)?;
+        check_space(checkpoint, saving_root, compression)?;
     }
 
     // Keys of each module, in index order.
@@ -279,10 +309,24 @@ pub fn split_and_save_layers(
             views.push((k.to_string(), view));
         }
         let out = layer_file(&saving, layer);
-        safetensors::serialize_to_file(views, None, &out).map_err(|e| Error::Checkpoint {
+        let bad = |e: safetensors::SafeTensorError| Error::Checkpoint {
             path: out.clone(),
             message: e.to_string(),
-        })?;
+        };
+        match compression {
+            None => safetensors::serialize_to_file(views, None, &out).map_err(bad)?,
+            Some(c) => {
+                let owned = compress_views(&views, c)?;
+                let views: Vec<(String, TensorView<'_>)> = owned
+                    .iter()
+                    .map(|(n, dtype, shape, data)| {
+                        Ok((n.clone(), TensorView::new(*dtype, shape.clone(), data)?))
+                    })
+                    .collect::<std::result::Result<_, safetensors::SafeTensorError>>()
+                    .map_err(bad)?;
+                safetensors::serialize_to_file(views, None, &out).map_err(bad)?;
+            }
+        }
         File::create(done_marker(&saving, layer)).at(done_marker(&saving, layer))?;
         report.written += 1;
 
@@ -299,6 +343,101 @@ pub fn split_and_save_layers(
         maps.retain(|f, _| still_needed.contains(f.as_str()));
     }
     Ok(report)
+}
+
+type Owned = (String, Dtype, Vec<usize>, Vec<u8>);
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// `compress_layer_state_dict`: weights with at least two dimensions become codes plus the tensors
+/// AirLLM stores next to them; the rest are kept as they are.
+fn compress_views(views: &[(String, TensorView<'_>)], c: Compression) -> Result<Vec<Owned>> {
+    let mut out = Vec::new();
+    for (name, v) in views {
+        let (raw, round) = match v.dtype() {
+            Dtype::BF16 => (RawDtype::BF16, Round::BF16),
+            Dtype::F16 => (RawDtype::F16, Round::F16),
+            Dtype::F32 => (RawDtype::F32, Round::F32),
+            _ if v.shape().len() < 2 => {
+                out.push((
+                    name.clone(),
+                    v.dtype(),
+                    v.shape().to_vec(),
+                    v.data().to_vec(),
+                ));
+                continue;
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "compressing {name} of dtype {other:?}"
+                )));
+            }
+        };
+        if v.shape().len() < 2 {
+            out.push((
+                name.clone(),
+                v.dtype(),
+                v.shape().to_vec(),
+                v.data().to_vec(),
+            ));
+            continue;
+        }
+        let n: usize = v.shape().iter().product();
+        let mut values = vec![0f32; n];
+        crate::kernels::decode_row(raw, v.data(), &mut values);
+        match c {
+            Compression::Bits4 => {
+                let (packed, absmax) = quant::quantize_nf4(&values);
+                // Python's `json.dumps` of bitsandbytes' quant state, separators included.
+                let shape: Vec<String> = v.shape().iter().map(usize::to_string).collect();
+                let state = format!(
+                    "{{\"quant_type\": \"nf4\", \"blocksize\": {}, \"dtype\": \"{}\", \"shape\": [{}]}}",
+                    c.blocksize(),
+                    round.name(),
+                    shape.join(", ")
+                );
+                out.push((name.clone(), Dtype::U8, vec![packed.len(), 1], packed));
+                out.push((
+                    format!("{name}.4bit.absmax"),
+                    Dtype::F32,
+                    vec![absmax.len()],
+                    f32_bytes(&absmax),
+                ));
+                out.push((
+                    format!("{name}.4bit.quant_map"),
+                    Dtype::F32,
+                    vec![16],
+                    f32_bytes(quant::nf4_code()),
+                ));
+                let sb = state.into_bytes();
+                out.push((
+                    format!("{name}.4bit.quant_state.bitsandbytes__nf4"),
+                    Dtype::U8,
+                    vec![sb.len()],
+                    sb,
+                ));
+            }
+            Compression::Bits8 => {
+                let (codes, absmax) = quant::quantize_8bit(&values);
+                out.push((name.clone(), Dtype::U8, v.shape().to_vec(), codes));
+                out.push((
+                    format!("{name}.8bit.absmax"),
+                    Dtype::F32,
+                    vec![absmax.len()],
+                    f32_bytes(&absmax),
+                ));
+                out.push((
+                    format!("{name}.8bit.code"),
+                    Dtype::F32,
+                    vec![256],
+                    f32_bytes(quant::dynamic_8bit_code()),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A local checkpoint directory, or a Hugging Face repo id downloaded to the cache.
@@ -342,7 +481,6 @@ pub fn resolve_checkpoint(model: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use safetensors::{Dtype, tensor::TensorView};
 
     fn write_shard(path: &Path, tensors: &[(&str, Vec<f32>)]) {
         let bytes: Vec<(String, Vec<u8>, usize)> = tensors
@@ -397,7 +535,7 @@ mod tests {
             "model.norm.weight": "model-00003-of-00003.safetensors"}});
         std::fs::write(ck.join("model.safetensors.index.json"), index.to_string()).unwrap();
 
-        let r = split_and_save_layers(ck, None, &LayerNames::default()).unwrap();
+        let r = split_and_save_layers(ck, None, &LayerNames::default(), None).unwrap();
         assert_eq!(r.layers.len(), 4);
         assert_eq!((r.written, r.linked), (3, 1));
         let l0 = std::fs::read(layer_file(&r.saving_path, "model.layers.0.")).unwrap();
@@ -410,7 +548,7 @@ mod tests {
             4.0f32.to_le_bytes()
         );
 
-        let again = split_and_save_layers(ck, None, &LayerNames::default()).unwrap();
+        let again = split_and_save_layers(ck, None, &LayerNames::default(), None).unwrap();
         assert!(again.already_done);
     }
 

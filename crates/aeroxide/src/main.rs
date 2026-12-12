@@ -26,6 +26,9 @@ struct ModelArgs {
     /// Keep up to this many MiB of decoded layers in memory between tokens.
     #[arg(long, default_value_t = 0)]
     resident_mib: usize,
+    /// Use AirLLM's compressed layers: `4bit` (NF4, about 0.28x the disk and reads) or `8bit`.
+    #[arg(long)]
+    compression: Option<String>,
     /// Run on the first CUDA GPU (needs a build with `--features cuda`).
     #[arg(long)]
     cuda: bool,
@@ -38,6 +41,9 @@ enum Command {
         model: String,
         #[arg(long)]
         split_dir: Option<PathBuf>,
+        /// Compress the layers like AirLLM: `4bit` (NF4) or `8bit`.
+        #[arg(long)]
+        compression: Option<String>,
     },
     /// Generate text after a prompt.
     Generate {
@@ -98,6 +104,12 @@ enum Command {
     },
 }
 
+fn parse_compression(s: &str) -> aeroxide::Result<aeroxide::quant::Compression> {
+    aeroxide::quant::Compression::parse(s).ok_or_else(|| {
+        aeroxide::Error::Value(format!("compression must be 4bit or 8bit, not {s:?}"))
+    })
+}
+
 fn options(a: &ModelArgs) -> aeroxide::Result<Options> {
     let device = if a.cuda {
         candle_core::Device::new_cuda(0)?
@@ -109,6 +121,11 @@ fn options(a: &ModelArgs) -> aeroxide::Result<Options> {
         prefetching: !a.no_prefetch,
         device,
         resident_bytes: a.resident_mib * 1024 * 1024,
+        compression: a
+            .compression
+            .as_deref()
+            .map(parse_compression)
+            .transpose()?,
         ..Options::default()
     })
 }
@@ -122,12 +139,17 @@ fn peak_rss_mib() -> Option<f64> {
 
 fn run(cli: Cli) -> aeroxide::Result<()> {
     match cli.command {
-        Command::Split { model, split_dir } => {
+        Command::Split {
+            model,
+            split_dir,
+            compression,
+        } => {
             let path = aeroxide::split::resolve_checkpoint(&model)?;
             let r = aeroxide::split::split_and_save_layers(
                 &path,
                 split_dir.as_deref(),
                 &aeroxide::split::layer_names_for(&path),
+                compression.as_deref().map(parse_compression).transpose()?,
             )?;
             if r.already_done {
                 println!("saved layers already found in {}", r.saving_path.display());

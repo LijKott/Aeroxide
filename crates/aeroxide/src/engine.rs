@@ -16,7 +16,7 @@ use safetensors::SafeTensors;
 use crate::config::Config;
 use crate::error::{Error, IoContext, Result};
 use crate::kernels::RawDtype;
-use crate::model::{self, KvCache, RawTensor, Rope, Weights};
+use crate::model::{self, KvCache, QuantMeta, RawTensor, Rope, Weights};
 use crate::plan::LayerNames;
 use crate::sample::{GenerationConfig, Sampler};
 use crate::split::{self, layer_file};
@@ -34,6 +34,8 @@ pub struct Options {
     /// Keep up to this many bytes of decoded module weights in memory between forward passes
     /// instead of streaming them again. 0 streams everything, like AirLLM.
     pub resident_bytes: usize,
+    /// Split into AirLLM's 4-bit or 8-bit compressed layers (`splitted_model.4bit` / `.8bit`).
+    pub compression: Option<crate::quant::Compression>,
 }
 
 impl Default for Options {
@@ -44,6 +46,7 @@ impl Default for Options {
             dtype: None,
             device: Device::Cpu,
             resident_bytes: 0,
+            compression: None,
         }
     }
 }
@@ -146,8 +149,112 @@ pub fn load_module(
     let keep_raw = device.is_cpu() && dtype == DType::F32;
     let mut tensors = HashMap::new();
     let mut raw = HashMap::new();
-    for (name, info) in meta.tensors() {
+    let infos = meta.tensors();
+    let bytes_of = |n: &str| -> Option<&[u8]> {
+        let i = infos.get(n)?;
+        Some(&map[data_start + i.data_offsets.0..data_start + i.data_offsets.1])
+    };
+    let f32s = |b: &[u8]| -> Vec<f32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    for (name, info) in &infos {
+        let name = name.clone();
         let short = name.strip_prefix(module).unwrap_or(&name).to_string();
+        let (s, e) = (
+            data_start + info.data_offsets.0,
+            data_start + info.data_offsets.1,
+        );
+        // AirLLM compression: the codes, read in place; the absmax stays raw beside them; the
+        // code table and quant state are read once here.
+        if short.contains(".4bit.") || short.contains(".8bit.") {
+            if short.ends_with(".absmax") {
+                raw.insert(
+                    short,
+                    RawTensor {
+                        dtype: RawDtype::F32,
+                        shape: info.shape.clone(),
+                        start: s,
+                        end: e,
+                        quant: None,
+                    },
+                );
+            }
+            continue;
+        }
+        let q4 = format!("{name}.4bit.quant_state.bitsandbytes__nf4");
+        let q8 = format!("{name}.8bit.code");
+        let quant = if let Some(state) = bytes_of(&q4) {
+            let st: serde_json::Value = serde_json::from_slice(state)?;
+            let shape: Vec<usize> = st["shape"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let round = st["dtype"]
+                .as_str()
+                .and_then(crate::quant::Round::from_name);
+            let code = bytes_of(&format!("{name}.4bit.quant_map")).map(f32s);
+            match (
+                shape.len(),
+                round,
+                code,
+                st["blocksize"].as_u64(),
+                st["quant_type"].as_str(),
+            ) {
+                (2, Some(round), Some(code), Some(bs), Some("nf4")) => Some((
+                    shape,
+                    QuantMeta {
+                        tag: "4bit",
+                        code,
+                        nibbles: true,
+                        blocksize: bs as usize,
+                        round,
+                    },
+                )),
+                _ => {
+                    return Err(Error::Checkpoint {
+                        path: path.clone(),
+                        message: format!("bad 4-bit quant state of {name}: {st}"),
+                    });
+                }
+            }
+        } else {
+            bytes_of(&q8).map(|code| {
+                (
+                    info.shape.clone(),
+                    QuantMeta {
+                        tag: "8bit",
+                        code: f32s(code),
+                        nibbles: false,
+                        blocksize: crate::quant::Compression::Bits8.blocksize(),
+                        round: crate::quant::Round::F16,
+                    },
+                )
+            })
+        };
+        if let Some((shape, q)) = quant {
+            if !keep_raw {
+                return Err(Error::Unsupported("compressed layers on a GPU".into()));
+            }
+            raw.insert(
+                short,
+                RawTensor {
+                    dtype: RawDtype::F32,
+                    shape,
+                    start: s,
+                    end: e,
+                    quant: Some(q),
+                },
+            );
+            continue;
+        }
         let (s, e) = (
             data_start + info.data_offsets.0,
             data_start + info.data_offsets.1,
@@ -167,6 +274,7 @@ pub fn load_module(
                     shape: info.shape.clone(),
                     start: s,
                     end: e,
+                    quant: None,
                 },
             );
             continue;
@@ -196,10 +304,16 @@ impl Aeroxide {
         let model_path = split::resolve_checkpoint(model)?;
         let config = Config::from_file(&model_path.join("config.json"))?;
         let names = config.module_names.clone();
+        if opts.compression.is_some() && config.fp8_block.is_some() {
+            return Err(Error::Unsupported(
+                "compressing an FP8 checkpoint again".into(),
+            ));
+        }
         let report = split::split_and_save_layers(
             &model_path,
             opts.layer_shards_saving_path.as_deref(),
             &names,
+            opts.compression,
         )?;
         let head_file = if config.tie_word_embeddings {
             format!("{}.", names.embed)
