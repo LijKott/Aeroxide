@@ -1,9 +1,9 @@
 //! Which module owns each checkpoint tensor, and in which order the modules are split.
 //!
 //! Port of the planning half of `split_and_save_layers` in `airllm/utils.py`, plus its helpers
-//! `layer_owner` and `cpu_resident_module_names`. The two helpers are also ported value for value
-//! in `rust/split-plan-rs`, where `rust-anything gate` checks them against the original; the tests
-//! at the bottom of this file replay that recording against these typed versions.
+//! `layer_owner` and `cpu_resident_module_names`. The two helpers were first ported value for value
+//! with rust-anything and passed its gate against 202 recorded calls of the original; the tests at
+//! the bottom of this file replay that recording (`tests/data/split_plan_cases.jsonl`).
 
 use indexmap::IndexMap;
 
@@ -247,11 +247,11 @@ mod tests {
         assert!(err.to_string().contains("invalid literal for int()"));
     }
 
-    /// Replays the `rust-anything` recording of the original helpers on the typed versions,
+    /// Replays the rust-anything recording of the original helpers on the typed versions,
     /// for every case whose arguments are plain strings and lists of strings.
     #[test]
     fn matches_the_recorded_original() {
-        let cases = include_str!("../../../rust/split-plan-rs/cases.jsonl");
+        let cases = include_str!("../tests/data/split_plan_cases.jsonl");
         let mut checked = 0;
         for line in cases.lines() {
             let case: Value = serde_json::from_str(line).unwrap();

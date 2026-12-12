@@ -84,10 +84,16 @@ so generation then runs to its length limit); the output head is the embedding e
 config ties them.
 
 ## ADR-012: Split behavior where AirLLM's splitter is broken
-Status: proposed, waiting for the user's decision (2026-12-12)
+Status: accepted by the user (2026-12-12): "whichever way is faster and more efficient"
 Context: the review found two inputs where AirLLM writes incomplete layer files: shards numbered
 from 0 (`model-00000-of-...`; its shard cursor starts at 0 and never loads shard 0) and a module
 spread over several files without `-` in their names (only the first is loaded). It also uses the
 `.bin` index when both formats exist, and raises on a broken symlink in `check_space`.
-Decision (proposed): Aeroxide writes every module complete in these cases instead of reproducing the
+Decision: Aeroxide writes every module complete in these cases instead of reproducing the
 incomplete files, which would only fail later or produce wrong output. Intended differences.
+
+## ADR-013: The repository holds no AirLLM code
+Status: accepted (2026-12-12), supersedes the reference copy of ADR-005
+Decision: the copies of AirLLM's Python package and tests, and the rust-anything PyO3 scaffold of
+the helper unit, are removed. The helper recording moves to `crates/aeroxide/tests/data`; the
+parity scripts run against an AirLLM installed outside the repository.

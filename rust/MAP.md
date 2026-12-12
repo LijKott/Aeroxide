@@ -1,12 +1,12 @@
 # Port map
 
 Goal: AirLLM's layer-streaming inference as a Rust binary and library, faster and leaner than the
-original, with the same output. Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-012).
-Terms: [GLOSSARY.md](GLOSSARY.md). Measured unit state: `rust-anything map --write` -> PORT_MAP.md.
+original, with the same output. Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-013).
+Terms: [GLOSSARY.md](GLOSSARY.md). 
 
 | Unit | State | Proof |
 | --- | --- | --- |
-| `airllm/utils.py`: `layer_owner`, `cpu_resident_module_names` | done | `rust/split-plan-rs`: 202/202 cases, gate passes |
+| `airllm/utils.py`: `layer_owner`, `cpu_resident_module_names` | done | rust-anything gate passed (202/202); recording replayed by `cargo test` |
 | `airllm/utils.py`: split planning, `split_and_save_layers`, `check_space`, `link_or_copy_file`, `find_or_create_local_splitted_path` | done (safetensors, uncompressed) | `crates/aeroxide/src/{plan,split}.rs` unit tests; parity runs split real checkpoints |
 | `airllm/persist/safetensor_model_persister.py` | done | `split::layer_saved`, same file layout |
 | `airllm/airllm_base.py` streaming + prefetch | done (CPU) | `bench/parity.py` |
@@ -18,7 +18,5 @@ Terms: [GLOSSARY.md](GLOSSARY.md). Measured unit state: `rust-anything map --wri
 | ChatGLM, Baichuan, InternLM, Qwen (v1) | open | |
 | LoRA training, MLX, RLHF, anima | out of scope (ADR-002) | |
 | CUDA | builds, untested (ADR-004) | |
-
-Open question for the user: ADR-012 (split differences where AirLLM writes incomplete files).
 
 No claims are open.

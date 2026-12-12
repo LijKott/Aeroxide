@@ -107,15 +107,14 @@ module), so a model split by either tool loads in the other.
 ## How it was ported and checked
 
 The port was done with [rust-anything](https://github.com/erkamyaman/rust-anything). AirLLM's
-checkpoint planning helpers (`layer_owner`, `cpu_resident_module_names`) are ported in
-`rust/split-plan-rs` and checked against 202 recorded calls of the original
-(`rust-anything gate` passes); the typed versions in `crates/aeroxide/src/plan.rs` replay the same
-recording in `cargo test`. The tensor code has no Python-callable equivalent to record, so it is
+checkpoint planning helpers (`layer_owner`, `cpu_resident_module_names`) were ported first and
+passed `rust-anything gate` against 202 recorded calls of the original; `cargo test` replays that
+recording (`crates/aeroxide/tests/data/split_plan_cases.jsonl`) on the versions in `plan.rs`. The tensor code has no Python-callable equivalent to record, so it is
 held to AirLLM end to end by `bench/parity.py`: identical generated tokens and next-token scores
 within 1e-4. Decisions and their reasons are in [rust/DECISIONS.md](rust/DECISIONS.md).
 
-`airllm/` is an unmodified copy of AirLLM's Python package, kept as the reference the port is
-checked against.
+To rerun the comparison, install AirLLM (`pip install airllm`, or an editable clone) with PyTorch
+and transformers in a Python environment and run `bench/parity.py` from it.
 
 ## License
 

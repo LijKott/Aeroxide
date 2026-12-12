@@ -12,6 +12,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,7 @@ def main():
     ap.add_argument("--new-tokens", type=int, default=20)
     ap.add_argument("--tolerance", type=float, default=1e-4)
     ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--keep-splits", action="store_true", help="keep each model's split copies")
     ap.add_argument("--repeat", type=int, default=1, help="time each run this many times, keep the fastest")
     args = ap.parse_args()
     work = Path(args.work)
@@ -82,6 +84,9 @@ def main():
                 "tokens": len(ax["new_tokens"]),
             })
             print(json.dumps(rows[-1]), flush=True)
+        if not args.keep_splits:
+            for suffix in ("aeroxide", "airllm"):
+                shutil.rmtree(work / f"{tag}-{suffix}", ignore_errors=True)
 
     lines = [
         "# Aeroxide vs AirLLM",
