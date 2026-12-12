@@ -29,6 +29,12 @@ struct ModelArgs {
     /// Use AirLLM's compressed layers: `4bit` (NF4, about 0.28x the disk and reads) or `8bit`.
     #[arg(long)]
     compression: Option<String>,
+    /// A LoRA adapter (safetensors, as `train --save-adapter` writes it) to apply.
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    /// The adapter's alpha (its scale is alpha / rank).
+    #[arg(long, default_value_t = 32.0)]
+    lora_alpha: f64,
     /// Run on the first CUDA GPU (needs a build with `--features cuda`).
     #[arg(long)]
     cuda: bool,
@@ -86,6 +92,44 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Train a LoRA adapter with the frozen model streamed from disk (AirLLM's AirLLMLoRA).
+    Train {
+        #[command(flatten)]
+        model: ModelArgs,
+        /// Examples: .jsonl / .json (`text`, `prompt`+`completion`, `instruction`+`output`,
+        /// `messages`) or .txt (blank-line-separated).
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        seq_len: usize,
+        #[arg(long, default_value_t = 1)]
+        epochs: usize,
+        /// Stop after this many steps (one example per step).
+        #[arg(long)]
+        steps: Option<usize>,
+        #[arg(long, default_value_t = 1e-4)]
+        lr: f64,
+        #[arg(long, default_value_t = 0.0)]
+        weight_decay: f64,
+        #[arg(long, default_value_t = 16)]
+        lora_r: usize,
+        /// Linears to adapt, by their last name component.
+        #[arg(long, value_delimiter = ',')]
+        targets: Option<Vec<String>>,
+        /// Start from this adapter instead of a fresh one.
+        #[arg(long)]
+        init_adapter: Option<PathBuf>,
+        #[arg(long)]
+        save_adapter: Option<PathBuf>,
+        /// Tokens per chunk of the loss.
+        #[arg(long, default_value_t = 64)]
+        ce_chunk: usize,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Print each step as a JSON line.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the logits of the last prompt token as JSON (for parity checks).
     Logits {
         #[command(flatten)]
@@ -137,8 +181,86 @@ fn peak_rss_mib() -> Option<f64> {
     Some(kb / 1024.0)
 }
 
+fn open(a: &ModelArgs) -> aeroxide::Result<Aeroxide> {
+    let mut m = Aeroxide::from_pretrained(&a.model, options(a)?)?;
+    if let Some(p) = &a.adapter {
+        m.load_adapter(p, a.lora_alpha)?;
+    }
+    Ok(m)
+}
+
 fn run(cli: Cli) -> aeroxide::Result<()> {
     match cli.command {
+        Command::Train {
+            model,
+            data,
+            seq_len,
+            epochs,
+            steps,
+            lr,
+            weight_decay,
+            lora_r,
+            targets,
+            init_adapter,
+            save_adapter,
+            ce_chunk,
+            seed,
+            json,
+        } => {
+            use aeroxide::train::{LoraOptions, Trainer, encode_record, load_records};
+            let m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
+            let records = load_records(&data)?;
+            let examples = records
+                .iter()
+                .map(|(t, p)| encode_record(&m, t, p.as_deref(), seq_len))
+                .collect::<aeroxide::Result<Vec<_>>>()?;
+            let mut opts = LoraOptions {
+                r: lora_r,
+                alpha: model.lora_alpha,
+                lr,
+                weight_decay,
+                seed,
+                ce_chunk,
+                ..LoraOptions::default()
+            };
+            if let Some(t) = targets {
+                opts.targets = t;
+            }
+            let mut trainer = Trainer::new(m, opts)?;
+            if let Some(p) = &init_adapter {
+                trainer.load_adapter(p)?;
+            }
+            let mut step = 0usize;
+            'outer: for epoch in 0..epochs {
+                for ex in &examples {
+                    if steps.is_some_and(|s| step >= s) {
+                        break 'outer;
+                    }
+                    let t = Instant::now();
+                    let loss = trainer.train_step(ex)?;
+                    let secs = t.elapsed().as_secs_f64();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"step": step, "epoch": epoch, "loss": loss, "tokens": ex.ids.len(), "seconds": secs})
+                        );
+                    } else {
+                        println!(
+                            "step {step} epoch {epoch} loss {loss:.4} ({} tokens, {secs:.2}s)",
+                            ex.ids.len()
+                        );
+                    }
+                    step += 1;
+                }
+            }
+            if let Some(p) = &save_adapter {
+                trainer.save_adapter(p)?;
+                eprintln!("saved adapter to {}", p.display());
+            }
+            if json {
+                eprintln!("peak RSS {:.0} MiB", peak_rss_mib().unwrap_or(f64::NAN));
+            }
+        }
         Command::Split {
             model,
             split_dir,
@@ -177,7 +299,7 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             stats,
             json,
         } => {
-            let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
+            let mut m = open(&model)?;
             let ids = match &prompt_ids {
                 Some(ids) => ids.clone(),
                 None => m.encode(&prompt)?,
@@ -275,7 +397,7 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             prompt,
             prompt_ids,
         } => {
-            let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
+            let mut m = open(&model)?;
             let ids = match &prompt_ids {
                 Some(ids) => ids.clone(),
                 None => m.encode(&prompt)?,

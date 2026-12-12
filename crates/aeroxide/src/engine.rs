@@ -86,6 +86,8 @@ pub struct Aeroxide {
     resident: HashMap<String, std::sync::Arc<Weights>>,
     resident_used: usize,
     head_file: String,
+    /// LoRA adapters per decoder layer, applied in every forward pass.
+    adapter: Option<Vec<HashMap<String, model::Lora>>>,
     /// Row norms of the head, computed once (`NormHead`).
     head_norms: Option<Tensor>,
 }
@@ -295,6 +297,8 @@ pub fn load_module(
         map: (!raw.is_empty()).then_some(map),
         raw,
         fp8_block,
+        lora: HashMap::new(),
+        train: false,
     })
 }
 
@@ -356,6 +360,7 @@ impl Aeroxide {
             resident: HashMap::new(),
             resident_used: 0,
             head_file,
+            adapter: None,
             head_norms: None,
             config,
         })
@@ -368,6 +373,83 @@ impl Aeroxide {
             Module::Norm => format!("{}.", self.names.norm),
             Module::Head => self.head_file.clone(),
         }
+    }
+
+    /// Load one module of the split by its file name (`model.norm.`), for training and tools.
+    pub fn load_named(&self, module: &str) -> Result<Weights> {
+        load_module(
+            &self.split_path,
+            module,
+            self.dtype,
+            &self.opts.device,
+            false,
+            self.config.fp8_block,
+        )
+    }
+
+    /// Load decoder layer `i`, with the adapter attached when one is loaded.
+    pub fn load_layer(&self, i: usize) -> Result<Weights> {
+        let mut w = self.load_named(&self.module_file(&Module::Layer(i)))?;
+        if let Some(a) = &self.adapter {
+            w.lora = a.get(i).cloned().unwrap_or_default();
+        }
+        Ok(w)
+    }
+
+    /// Load the output head (the embedding table when they are tied).
+    pub fn load_head(&self) -> Result<Weights> {
+        self.load_named(&self.head_file)
+    }
+
+    /// cos/sin tables for positions `start..start + len`.
+    pub fn rope_tables(&self, start: usize, len: usize) -> Result<(Tensor, Tensor)> {
+        self.rope.tables(start, len, self.dtype, &self.opts.device)
+    }
+
+    /// Use a LoRA adapter saved by `Trainer::save_adapter` (AirLLM's `lora_state_dict` names) in
+    /// every forward pass.
+    pub fn load_adapter(&mut self, path: &Path, alpha: f64) -> Result<()> {
+        let t = candle_core::safetensors::load(path, &Device::Cpu)?;
+        let prefix = format!("{}.", self.config.module_names.layer_prefix);
+        let mut layers: Vec<HashMap<String, model::Lora>> =
+            vec![HashMap::new(); self.config.num_hidden_layers];
+        for (k, a) in &t {
+            let Some(rest) = k
+                .strip_prefix(&prefix)
+                .and_then(|r| r.strip_suffix(".lora_A"))
+            else {
+                continue;
+            };
+            let (idx, base) = rest
+                .split_once('.')
+                .ok_or_else(|| Error::Value(format!("bad adapter key {k}")))?;
+            let i: usize = idx
+                .parse()
+                .map_err(|_| Error::Value(format!("bad adapter key {k}")))?;
+            let b = t
+                .get(&format!("{prefix}{i}.{base}.lora_B"))
+                .ok_or_else(|| Error::Value(format!("{k} has no lora_B")))?;
+            let r = a.dim(0)?;
+            let slot = layers
+                .get_mut(i)
+                .ok_or_else(|| Error::Value(format!("{k}: no layer {i}")))?;
+            slot.insert(
+                base.to_string(),
+                model::Lora {
+                    a: a.to_dtype(DType::F32)?,
+                    b: b.to_dtype(DType::F32)?,
+                    scaling: alpha / r as f64,
+                },
+            );
+        }
+        if layers.iter().all(HashMap::is_empty) {
+            return Err(Error::Value(format!(
+                "no LoRA tensors in {}",
+                path.display()
+            )));
+        }
+        self.adapter = Some(layers);
+        Ok(())
     }
 
     /// Forget the key/value cache.
@@ -468,8 +550,18 @@ impl Aeroxide {
                         let h = x
                             .as_ref()
                             .ok_or_else(|| Error::Value("no hidden state".into()))?;
+                        let with_adapter;
+                        let wl: &Weights = match self.adapter.as_ref().and_then(|a| a.get(*i)) {
+                            Some(l) if !l.is_empty() => {
+                                let mut c = (*w).clone();
+                                c.lora = l.clone();
+                                with_adapter = c;
+                                &with_adapter
+                            }
+                            _ => &w,
+                        };
                         model::decoder_layer(
-                            &w,
+                            wl,
                             &self.config,
                             *i,
                             h,

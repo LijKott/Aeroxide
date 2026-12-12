@@ -152,3 +152,18 @@ dtype (NF4) or float16 (8-bit), as AirLLM's `uncompress_layer_state_dict` does.
 for Qwen2.5-0.5B 4-bit, 0 of 628 for 8-bit) and builds the dequantized reference for parity.
 Consequences: bitsandbytes' CUDA kernels may pick other codes than its CPU ones at bucket edges; a
 split written by AirLLM on a GPU still loads, with the codes it holds.
+
+## ADR-019: Streamed LoRA training, checked against AirLLM's own LoRA pieces
+Status: accepted (2026-12-12)
+Context: AirLLM's `AirLLMLoRA` trains only Qwen3.5 / Qwen3.8, architectures Aeroxide does not run.
+Its method is general: frozen layers streamed from disk, each layer's input kept, the layer recomputed
+with gradients on the way back, LoRA `y = x W^T + (x A^T) B^T * alpha / r` on the target linears,
+`chunked_linear_cross_entropy` on the shifted hidden states, AdamW.
+Decision: `aeroxide train` does the same for the dense architectures Aeroxide runs (MoE and MLA
+refused), with AirLLM's data formats (`load_records`, `encode_record`) and its adapter names
+(`model.layers.N.self_attn.q_proj.lora_A`), saved as safetensors instead of a torch pickle.
+`generate --adapter` applies one. `bench/ref_lora.py` trains the same transformers model with
+AirLLM's `inject_lora` and `chunked_linear_cross_entropy` and `torch.optim.AdamW`.
+Bar: per-step losses within 1e-4 and the whole adapter update within 2% (relative L2). Adam divides
+by the gradient's size, so elements whose gradient is noise-level take full steps of either sign; on
+Qwen2.5-0.5B 574 of 2.2M elements differ by more than 1e-4, the update by 0.94% overall.

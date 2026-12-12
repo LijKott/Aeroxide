@@ -43,6 +43,7 @@ pub struct QuantMeta {
 /// The tensors of one module, keyed by their name without the module prefix. On the CPU the
 /// weight matrices stay in the mapped file (`raw`) and are read by the kernels; everything else
 /// is decoded into candle tensors.
+#[derive(Clone)]
 pub struct Weights {
     pub module: String,
     pub tensors: HashMap<String, Tensor>,
@@ -50,6 +51,19 @@ pub struct Weights {
     pub map: Option<Arc<Mmap>>,
     /// `quantization_config.weight_block_size` of an FP8 checkpoint.
     pub fp8_block: Option<[usize; 2]>,
+    /// LoRA adapters of this module's linears, by base name (`self_attn.q_proj`).
+    pub lora: HashMap<String, Lora>,
+    /// Build a graph that gradients can flow through (training): every operation is a plain
+    /// differentiable one, and frozen weights are widened into ordinary tensors.
+    pub train: bool,
+}
+
+/// One LoRA adapter: `y += (x A^T) B^T * scaling`, with `A` `(r, in)` and `B` `(out, r)`.
+#[derive(Clone, Debug)]
+pub struct Lora {
+    pub a: Tensor,
+    pub b: Tensor,
+    pub scaling: f64,
 }
 
 impl Weights {
@@ -137,6 +151,28 @@ impl Weights {
 
     /// `x @ W^T (+ b)` for the weight `name` of shape `(out, in)`.
     pub fn linear(&self, name: &str, x: &Tensor, bias: Option<&str>) -> Result<Tensor> {
+        let y = self.base_linear(name, x, bias)?;
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        match self.lora.get(base) {
+            Some(l) => {
+                let delta = x.broadcast_matmul(&l.a.t()?)?.broadcast_matmul(&l.b.t()?)?;
+                Ok((y + (delta * l.scaling)?)?)
+            }
+            None => Ok(y),
+        }
+    }
+
+    fn base_linear(&self, name: &str, x: &Tensor, bias: Option<&str>) -> Result<Tensor> {
+        if self.train
+            && let Some(m) = self.matrix(name)?
+        {
+            let wt = Tensor::from_vec(kernels::decode_matrix(&m), (m.n, m.k), x.device())?;
+            let y = x.broadcast_matmul(&wt.t()?)?;
+            return Ok(match bias {
+                Some(b) => y.broadcast_add(self.get(b)?)?,
+                None => y,
+            });
+        }
         let y = if let Some(m) = self.matrix(name)? {
             let (n, k) = (m.n, m.k);
             let dims = x.dims().to_vec();
@@ -163,6 +199,18 @@ impl Weights {
             Some(b) => y.broadcast_add(self.get(b)?)?,
             None => y,
         })
+    }
+
+    /// The weight `name` as a dense float32 tensor (decoded when it lies raw in the file).
+    pub fn dense(&self, name: &str) -> Result<Tensor> {
+        match self.matrix(name)? {
+            Some(m) => Ok(Tensor::from_vec(
+                kernels::decode_matrix(&m),
+                (m.n, m.k),
+                &Device::Cpu,
+            )?),
+            None => Ok(self.get(name)?.to_dtype(DType::F32)?),
+        }
     }
 
     /// Every tensor name the module holds, without its prefix.
@@ -421,16 +469,54 @@ fn causal_mask(
     Ok(Tensor::from_vec(m, (q_len, kv_len), dev)?.to_dtype(dtype)?)
 }
 
-fn rotate(x: &Tensor, cos: &Tensor, sin: &Tensor, style: RopeStyle) -> Result<Tensor> {
+/// RoPE from plain operations, which gradients flow through (`candle_nn`'s fused kernels have none).
+fn rotate_differentiable(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    style: RopeStyle,
+) -> Result<Tensor> {
+    let d = x.dim(D::Minus1)?;
+    let half = d / 2;
+    Ok(match style {
+        RopeStyle::Half => {
+            let cos = Tensor::cat(&[cos, cos], D::Minus1)?;
+            let sin = Tensor::cat(&[sin, sin], D::Minus1)?;
+            let x1 = x.narrow(D::Minus1, 0, half)?;
+            let x2 = x.narrow(D::Minus1, half, half)?;
+            let rotated = Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)?;
+            (x.broadcast_mul(&cos)? + rotated.broadcast_mul(&sin)?)?
+        }
+        RopeStyle::Interleave | RopeStyle::Complex => {
+            let mut dims = x.dims().to_vec();
+            dims.pop();
+            let mut pair = dims.clone();
+            pair.extend([half, 2]);
+            let xp = x.reshape(pair)?;
+            let x0 = xp.narrow(D::Minus1, 0, 1)?.squeeze(D::Minus1)?;
+            let x1 = xp.narrow(D::Minus1, 1, 1)?.squeeze(D::Minus1)?;
+            let o0 = (x0.broadcast_mul(cos)? - x1.broadcast_mul(sin)?)?;
+            let o1 = (x0.broadcast_mul(sin)? + x1.broadcast_mul(cos)?)?;
+            let mut out = dims;
+            out.push(d);
+            Tensor::stack(&[&o0, &o1], D::Minus1)?.reshape(out)?
+        }
+    })
+}
+
+fn rotate(x: &Tensor, cos: &Tensor, sin: &Tensor, style: RopeStyle, train: bool) -> Result<Tensor> {
     let d = x.dim(D::Minus1)?;
     let rot = cos.dim(1)? * 2;
     if rot < d {
         // Partial rotary (GLM): rotate the first `rot` dimensions, pass the rest through.
-        let r = rotate(&x.narrow(D::Minus1, 0, rot)?, cos, sin, style)?;
+        let r = rotate(&x.narrow(D::Minus1, 0, rot)?, cos, sin, style, train)?;
         return Ok(Tensor::cat(
             &[&r, &x.narrow(D::Minus1, rot, d - rot)?],
             D::Minus1,
         )?);
+    }
+    if train {
+        return rotate_differentiable(x, cos, sin, style);
     }
     let x = x.contiguous()?;
     Ok(match style {
@@ -442,11 +528,22 @@ fn rotate(x: &Tensor, cos: &Tensor, sin: &Tensor, style: RopeStyle) -> Result<Te
 }
 
 /// `softmax(q k^T * scale + mask) v` over the cached and new positions.
-fn attend(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64, mask: &Tensor) -> Result<Tensor> {
+fn attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    mask: &Tensor,
+    train: bool,
+) -> Result<Tensor> {
     let scores = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
-    let scores = scores.broadcast_add(mask)?;
-    let probs =
-        candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(q.dtype())?;
+    let scores = scores.broadcast_add(mask)?.to_dtype(DType::F32)?;
+    let probs = if train {
+        candle_nn::ops::softmax(&scores, D::Minus1)?
+    } else {
+        candle_nn::ops::softmax_last_dim(&scores)?
+    }
+    .to_dtype(q.dtype())?;
     Ok(probs.matmul(&v.contiguous()?)?)
 }
 
@@ -548,8 +645,8 @@ fn attention(
         )
     } else {
         (
-            rotate(&q.transpose(1, 2)?, cos, sin, cfg.rope_style)?,
-            rotate(&k.transpose(1, 2)?, cos, sin, cfg.rope_style)?,
+            rotate(&q.transpose(1, 2)?, cos, sin, cfg.rope_style, w.train)?,
+            rotate(&k.transpose(1, 2)?, cos, sin, cfg.rope_style, w.train)?,
         )
     };
     let v = v.reshape((b, t, nkv, hd))?.transpose(1, 2)?.contiguous()?;
@@ -564,7 +661,7 @@ fn attention(
         let window = cfg.layer_windows.get(index).copied().flatten();
         causal_mask(t, past, window, q.dtype(), h.device())?
     };
-    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask)?;
+    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask, w.train)?;
     let attn = attn.transpose(1, 2)?.reshape((b, t, nh * hd))?;
     let o = &cfg.layout.o;
     let o_bias = cfg.attention_bias.then(|| format!("{o}.bias"));
@@ -600,7 +697,7 @@ fn mla_attention(
     };
     let q = q.reshape((b, t, nh, nope + rope))?.transpose(1, 2)?;
     let q_pass = q.narrow(3, 0, nope)?;
-    let q_rot = rotate(&q.narrow(3, nope, rope)?, cos, sin, cfg.rope_style)?;
+    let q_rot = rotate(&q.narrow(3, nope, rope)?, cos, sin, cfg.rope_style, w.train)?;
 
     let ckv = w.linear(
         "self_attn.kv_a_proj_with_mqa.weight",
@@ -615,7 +712,7 @@ fn mla_attention(
     let k_rot = ckv
         .narrow(2, m.kv_lora_rank, rope)?
         .reshape((b, 1, t, rope))?;
-    let k_rot = rotate(&k_rot, cos, sin, cfg.rope_style)?;
+    let k_rot = rotate(&k_rot, cos, sin, cfg.rope_style, w.train)?;
     let kv = w.linear("self_attn.kv_b_proj.weight", &kv_nope, None)?;
     let kv = kv.reshape((b, t, nh, nope + vd))?.transpose(1, 2)?;
     let k_nope = kv.narrow(3, 0, nope)?;
@@ -626,7 +723,7 @@ fn mla_attention(
     let past = cache.len();
     let (k, v) = cache.append(k, v)?;
     let mask = causal_mask(t, past, None, q.dtype(), h.device())?;
-    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask)?;
+    let attn = attend(&q, &k, &v, cfg.softmax_scale, &mask, w.train)?;
     let attn = attn.transpose(1, 2)?.reshape((b, t, nh * vd))?;
     w.linear(
         "self_attn.o_proj.weight",

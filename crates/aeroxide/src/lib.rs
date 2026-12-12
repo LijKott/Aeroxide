@@ -23,6 +23,7 @@ pub mod plan;
 pub mod quant;
 pub mod sample;
 pub mod split;
+pub mod train;
 
 pub use engine::{Aeroxide, GenerateOptions, Options, Profile};
 pub use error::{Error, Result};
