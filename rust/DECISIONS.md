@@ -167,3 +167,14 @@ AirLLM's `inject_lora` and `chunked_linear_cross_entropy` and `torch.optim.AdamW
 Bar: per-step losses within 1e-4 and the whole adapter update within 2% (relative L2). Adam divides
 by the gradient's size, so elements whose gradient is noise-level take full steps of either sign; on
 Qwen2.5-0.5B 574 of 2.2M elements differ by more than 1e-4, the update by 0.94% overall.
+
+## ADR-020: The Mac path is Metal and Accelerate, tested on Apple silicon in CI
+Status: accepted (2026-12-12)
+Context: AirLLM runs Llama-family models on macOS through MLX (`airllm_llama_mlx.py`,
+`MlxModelPersister`). Aeroxide's CPU path already runs on macOS; there is no Mac here.
+Decision: `--features metal` with `--metal` runs on the Apple GPU through candle, and
+`--features accelerate` uses Apple's BLAS. CI runs every test, including `tests/smoke.rs` (split,
+generate, 4/8-bit, LoRA training, adapters on a tiny model), on `macos-latest` (Apple silicon), and
+builds the Metal feature there. Metal itself is built, not run: CI has no Metal device, so like CUDA
+it stays untested until someone runs it on a Mac. The Intel MKL feature was dropped: its dependency
+pins `once_cell` 1.19, which the Metal kernels cannot use in the same lockfile.

@@ -10,7 +10,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest runs on Apple silicon: the CPU path end to end (tests/smoke.rs).
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,3 +25,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --release --all-targets -- -D warnings
       - run: cargo test --release
+
+  metal:
+    # The Apple GPU build. CI has no Metal device to run it on, so this only builds it.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --features metal,accelerate

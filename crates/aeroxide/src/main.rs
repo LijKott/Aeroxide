@@ -38,6 +38,9 @@ struct ModelArgs {
     /// Run on the first CUDA GPU (needs a build with `--features cuda`).
     #[arg(long)]
     cuda: bool,
+    /// Run on the Apple GPU (needs a build with `--features metal`).
+    #[arg(long, conflicts_with = "cuda")]
+    metal: bool,
 }
 
 #[derive(Subcommand)]
@@ -157,6 +160,8 @@ fn parse_compression(s: &str) -> aeroxide::Result<aeroxide::quant::Compression> 
 fn options(a: &ModelArgs) -> aeroxide::Result<Options> {
     let device = if a.cuda {
         candle_core::Device::new_cuda(0)?
+    } else if a.metal {
+        candle_core::Device::new_metal(0)?
     } else {
         candle_core::Device::Cpu
     };
