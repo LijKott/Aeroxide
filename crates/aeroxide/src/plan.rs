@@ -56,12 +56,18 @@ pub fn cpu_resident_module_names<'a>(
     index_keys: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
     let mut out = names.cpu_resident.clone();
-    let Some(marker) = names.cpu_resident_marker.as_deref().filter(|m| !m.is_empty()) else {
+    let Some(marker) = names
+        .cpu_resident_marker
+        .as_deref()
+        .filter(|m| !m.is_empty())
+    else {
         return out;
     };
     let mut found: Vec<String> = Vec::new();
     for key in index_keys {
-        let Some(pos) = key.find(marker) else { continue };
+        let Some(pos) = key.find(marker) else {
+            continue;
+        };
         let prefix = &key[..pos + marker.len()];
         if !out.iter().any(|n| n == prefix) && !found.iter().any(|n| n == prefix) {
             found.push(prefix.to_string());
@@ -109,9 +115,10 @@ pub fn plan_layers(index: &IndexMap<String, String>, names: &LayerNames) -> Resu
     let mut ids = std::collections::BTreeSet::new();
     for k in index.keys().filter(|k| k.contains(prefix.as_str())) {
         let rest: String = k.chars().skip(prefix.chars().count()).collect();
-        let part = rest.split('.').nth(1).ok_or_else(|| {
-            Error::Index("list index out of range".to_string())
-        })?;
+        let part = rest
+            .split('.')
+            .nth(1)
+            .ok_or_else(|| Error::Index("list index out of range".to_string()))?;
         ids.insert(py_int(part)?);
     }
     let n_layers = ids.len();
@@ -133,8 +140,10 @@ pub fn plan_layers(index: &IndexMap<String, String>, names: &LayerNames) -> Resu
         .into_iter()
         .filter(|l| index.keys().any(|k| k.starts_with(l.as_str())))
         .collect();
-    let owned: std::collections::HashSet<&str> =
-        index.keys().filter_map(|k| layer_owner(k, &layers)).collect();
+    let owned: std::collections::HashSet<&str> = index
+        .keys()
+        .filter_map(|k| layer_owner(k, &layers))
+        .collect();
     let mut layers: Vec<String> = layers
         .iter()
         .filter(|l| owned.contains(l.as_str()))
@@ -168,7 +177,10 @@ pub fn passthrough(
 ) -> IndexMap<String, String> {
     let mut shard_contents: IndexMap<&str, Vec<&str>> = IndexMap::new();
     for (k, v) in index {
-        shard_contents.entry(v.as_str()).or_default().push(k.as_str());
+        shard_contents
+            .entry(v.as_str())
+            .or_default()
+            .push(k.as_str());
     }
     let mut out = IndexMap::new();
     for layer in layers {
@@ -180,7 +192,10 @@ pub fn passthrough(
         if files.any(|f| f != first) {
             continue;
         }
-        if shard_contents[first].iter().all(|k| k.starts_with(layer.as_str())) {
+        if shard_contents[first]
+            .iter()
+            .all(|k| k.starts_with(layer.as_str()))
+        {
             out.insert(layer.clone(), first.to_string());
         }
     }
@@ -202,7 +217,10 @@ mod tests {
     #[test]
     fn plans_a_sharded_llama() {
         let index = idx(&[
-            ("model.embed_tokens.weight", "model-00001-of-00002.safetensors"),
+            (
+                "model.embed_tokens.weight",
+                "model-00001-of-00002.safetensors",
+            ),
             ("model.layers.0.mlp.w", "model-00001-of-00002.safetensors"),
             ("model.layers.1.mlp.w", "model-00002-of-00002.safetensors"),
             ("model.layers.1.attn.w", "model-00001-of-00002.safetensors"),
@@ -211,7 +229,12 @@ mod tests {
         let layers = plan_layers(&index, &LayerNames::default()).unwrap();
         assert_eq!(
             layers,
-            ["model.embed_tokens.", "model.layers.0.", "model.layers.1.", "model.norm."]
+            [
+                "model.embed_tokens.",
+                "model.layers.0.",
+                "model.layers.1.",
+                "model.norm."
+            ]
         );
         let p = passthrough(&index, &layers);
         assert!(p.is_empty());
@@ -245,11 +268,17 @@ mod tests {
                         continue;
                     };
                     let got = layer_owner(key, &prefixes);
-                    assert_eq!(got.map(Value::from).unwrap_or(Value::Null), case["ok"], "{line}");
+                    assert_eq!(
+                        got.map(Value::from).unwrap_or(Value::Null),
+                        case["ok"],
+                        "{line}"
+                    );
                     checked += 1;
                 }
                 "cpu_resident_module_names" => {
-                    let Some(obj) = args[0].as_object() else { continue };
+                    let Some(obj) = args[0].as_object() else {
+                        continue;
+                    };
                     if obj.keys().any(|k| k.starts_with('$')) {
                         continue;
                     }
@@ -262,7 +291,9 @@ mod tests {
                         Some(Value::String(s)) => Some(Some(s.clone())),
                         _ => None,
                     };
-                    let (Some(resident), Some(marker)) = (resident, marker) else { continue };
+                    let (Some(resident), Some(marker)) = (resident, marker) else {
+                        continue;
+                    };
                     let keys = if marker.as_deref().is_some_and(|m| !m.is_empty()) {
                         match strs(&args[1]) {
                             Some(k) => k,

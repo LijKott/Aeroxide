@@ -26,9 +26,6 @@ struct ModelArgs {
     /// Keep up to this many MiB of decoded layers in memory between tokens.
     #[arg(long, default_value_t = 0)]
     resident_mib: usize,
-    /// Longest prompt plus output, in tokens.
-    #[arg(long, default_value_t = 512)]
-    max_seq_len: usize,
     /// Run on the first CUDA GPU (needs a build with `--features cuda`).
     #[arg(long)]
     cuda: bool,
@@ -49,8 +46,10 @@ enum Command {
         /// The prompt, used as is (no chat template).
         #[arg(short, long)]
         prompt: String,
-        #[arg(short = 'n', long, default_value_t = 20)]
-        max_new_tokens: usize,
+        /// Default: the model's generation config (max_length 20 counting the prompt when it
+        /// sets neither).
+        #[arg(short = 'n', long)]
+        max_new_tokens: Option<usize>,
         /// Sample with the model's temperature, top-k and top-p instead of picking the most
         /// likely token.
         #[arg(long)]
@@ -69,6 +68,9 @@ enum Command {
         /// Print where the time went.
         #[arg(long)]
         stats: bool,
+        /// Print one JSON object (tokens, text, timings) instead of streaming text.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the logits of the last prompt token as JSON (for parity checks).
     Logits {
@@ -90,7 +92,6 @@ fn options(a: &ModelArgs) -> aeroxide::Result<Options> {
         prefetching: !a.no_prefetch,
         device,
         resident_bytes: a.resident_mib * 1024 * 1024,
-        max_seq_len: a.max_seq_len,
         ..Options::default()
     })
 }
@@ -134,6 +135,7 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             repetition_penalty,
             seed,
             stats,
+            json,
         } => {
             let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
             let ids = m.encode(&prompt)?;
@@ -152,8 +154,14 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             let mut all = Vec::new();
             let mut stdout = std::io::stdout();
             let tokenizer = m.tokenizer.clone();
-            print!("{prompt}");
+            if !json {
+                print!("{prompt}");
+            }
             let out = m.generate(&ids, &opts, |tok| {
+                if json {
+                    first.get_or_insert(t.elapsed().as_secs_f64());
+                    return;
+                }
                 first.get_or_insert(t.elapsed().as_secs_f64());
                 all.push(tok);
                 // Print the text decoded so far minus what is already on screen.
@@ -169,6 +177,25 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
             });
             let out = out?;
             let text = m.decode(&out)?;
+            if json {
+                let total = t.elapsed().as_secs_f64();
+                let p = &m.profile;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ids": ids,
+                        "new_tokens": out,
+                        "text": text,
+                        "generate_s": total,
+                        "first_token_s": first.unwrap_or(0.0),
+                        "tok_per_s": out.len() as f64 / total,
+                        "load_s": p.load.as_secs_f64(),
+                        "compute_s": p.compute.as_secs_f64(),
+                        "peak_rss_mib": peak_rss_mib(),
+                    })
+                );
+                return Ok(());
+            }
             match text.strip_prefix(printed.as_str()) {
                 Some(rest) => println!("{rest}"),
                 None => println!(),
@@ -198,15 +225,18 @@ fn run(cli: Cli) -> aeroxide::Result<()> {
         Command::Logits { model, prompt } => {
             let mut m = Aeroxide::from_pretrained(&model.model, options(&model)?)?;
             let ids = m.encode(&prompt)?;
-            let logits = m.forward(&ids)?;
-            let last: Vec<f32> = logits.get(ids.len() - 1)?.to_vec1()?;
+            let logits = m.forward_last(&ids)?;
+            let last: Vec<f32> = logits.get(0)?.to_vec1()?;
             let mut scores = last.clone();
             let g = m.generation_config(&GenerateOptions {
                 do_sample: Some(false),
                 ..GenerateOptions::default()
             });
-            aeroxide::sample::Sampler::new(g, 0).process(&mut scores, &ids);
-            println!("{}", serde_json::json!({"ids": ids, "logits": last, "scores": scores}));
+            aeroxide::sample::Sampler::new(g, ids.len(), 0)?.process(&mut scores, &ids);
+            println!(
+                "{}",
+                serde_json::json!({"ids": ids, "logits": last, "scores": scores})
+            );
         }
     }
     Ok(())

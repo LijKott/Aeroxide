@@ -263,7 +263,10 @@ pub fn split_and_save_layers(
         report.written += 1;
 
         // Unmap shards no later module reads.
-        let pos = layers.iter().position(|l| l == layer).unwrap_or(layers.len());
+        let pos = layers
+            .iter()
+            .position(|l| l == layer)
+            .unwrap_or(layers.len());
         let still_needed: std::collections::HashSet<&str> = layers[pos + 1..]
             .iter()
             .flat_map(|l| owned.get(l.as_str()).into_iter().flatten())
@@ -292,7 +295,9 @@ pub fn resolve_checkpoint(model: &str) -> Result<PathBuf> {
         );
     }
     let (owner, name) = model.split_once('/').ok_or_else(|| {
-        Error::Download(format!("{model} is neither a local checkpoint nor an owner/name repo id"))
+        Error::Download(format!(
+            "{model} is neither a local checkpoint nor an owner/name repo id"
+        ))
     })?;
     let client = hf_hub::HFClientSync::new().map_err(|e| Error::Download(e.to_string()))?;
     let repo = client.model(owner, name);
@@ -328,7 +333,12 @@ mod tests {
             .collect();
         let views: Vec<(String, TensorView<'_>)> = bytes
             .iter()
-            .map(|(n, b, len)| (n.clone(), TensorView::new(Dtype::F32, vec![*len], b).unwrap()))
+            .map(|(n, b, len)| {
+                (
+                    n.clone(),
+                    TensorView::new(Dtype::F32, vec![*len], b).unwrap(),
+                )
+            })
             .collect();
         safetensors::serialize_to_file(views, None, path).unwrap();
     }
@@ -339,11 +349,17 @@ mod tests {
         let ck = dir.path();
         write_shard(
             &ck.join("model-00001-of-00003.safetensors"),
-            &[("model.embed_tokens.weight", vec![1.0, 2.0]), ("model.layers.0.a", vec![3.0])],
+            &[
+                ("model.embed_tokens.weight", vec![1.0, 2.0]),
+                ("model.layers.0.a", vec![3.0]),
+            ],
         );
         write_shard(
             &ck.join("model-00002-of-00003.safetensors"),
-            &[("model.layers.0.b", vec![4.0]), ("model.layers.1.a", vec![5.0])],
+            &[
+                ("model.layers.0.b", vec![4.0]),
+                ("model.layers.1.a", vec![5.0]),
+            ],
         );
         write_shard(
             &ck.join("model-00003-of-00003.safetensors"),
@@ -365,7 +381,10 @@ mod tests {
         let mut names = st.names();
         names.sort();
         assert_eq!(names, ["model.layers.0.a", "model.layers.0.b"]);
-        assert_eq!(st.tensor("model.layers.0.b").unwrap().data(), 4.0f32.to_le_bytes());
+        assert_eq!(
+            st.tensor("model.layers.0.b").unwrap().data(),
+            4.0f32.to_le_bytes()
+        );
 
         let again = split_and_save_layers(ck, None, &LayerNames::default()).unwrap();
         assert!(again.already_done);
@@ -375,6 +394,9 @@ mod tests {
     fn missing_weights_raise_file_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let err = read_index(dir.path()).unwrap_err();
-        assert!(err.to_string().starts_with("FileNotFoundError: No model weights found"));
+        assert!(
+            err.to_string()
+                .starts_with("FileNotFoundError: No model weights found")
+        );
     }
 }

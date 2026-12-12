@@ -8,7 +8,8 @@
 //! use aeroxide::{Aeroxide, GenerateOptions, Options};
 //! let mut model = Aeroxide::from_pretrained("Qwen/Qwen2.5-0.5B-Instruct", Options::default())?;
 //! let ids = model.encode("The capital of France is")?;
-//! let out = model.generate(&ids, &GenerateOptions::default(), |_| {})?;
+//! let opts = GenerateOptions { max_new_tokens: Some(20), ..Default::default() };
+//! let out = model.generate(&ids, &opts, |_| {})?;
 //! println!("{}", model.decode(&out)?);
 //! # Ok::<(), aeroxide::Error>(())
 //! ```
@@ -16,6 +17,7 @@
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod kernels;
 pub mod model;
 pub mod plan;
 pub mod sample;

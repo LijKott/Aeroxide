@@ -6,36 +6,166 @@
 //! with a causal mask, and a SiLU-gated MLP.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use candle_core::{D, DType, Device, Tensor};
+use memmap2::Mmap;
 
-use crate::config::Config;
+use crate::config::{Activation, Config};
 use crate::error::{Error, Result};
+use crate::kernels::{self, RawDtype};
 
-/// The tensors of one module, keyed by their name without the module prefix.
+/// From this many tokens in one pass, widening a matrix and calling GEMM beats the row kernel.
+const GEMM_MIN_TOKENS: usize = 8;
+
+/// A weight matrix left in the memory-mapped file: `bytes[start..end]` of the module's map.
+#[derive(Clone, Debug)]
+pub struct RawTensor {
+    pub dtype: RawDtype,
+    pub shape: Vec<usize>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The tensors of one module, keyed by their name without the module prefix. On the CPU the
+/// weight matrices stay in the mapped file (`raw`) and are read by the kernels; everything else
+/// is decoded into candle tensors.
 pub struct Weights {
     pub module: String,
     pub tensors: HashMap<String, Tensor>,
+    pub raw: HashMap<String, RawTensor>,
+    pub map: Option<Arc<Mmap>>,
 }
 
 impl Weights {
-    pub fn get(&self, name: &str) -> Result<&Tensor> {
-        self.tensors.get(name).ok_or_else(|| Error::Checkpoint {
+    fn missing(&self, name: &str) -> Error {
+        Error::Checkpoint {
             path: self.module.clone().into(),
             message: format!("missing tensor `{}{name}`", self.module),
-        })
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Tensor> {
+        self.tensors.get(name).ok_or_else(|| self.missing(name))
     }
 
     pub fn opt(&self, name: &str) -> Option<&Tensor> {
         self.tensors.get(name)
     }
 
+    fn raw(&self, name: &str) -> Option<(&RawTensor, &[u8])> {
+        let r = self.raw.get(name)?;
+        let map = self.map.as_ref()?;
+        Some((r, &map[r.start..r.end]))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name) || self.raw.contains_key(name)
+    }
+
     pub fn bytes(&self) -> usize {
-        self.tensors
+        let decoded: usize = self
+            .tensors
             .values()
             .map(|t| t.elem_count() * t.dtype().size_in_bytes())
-            .sum()
+            .sum();
+        decoded + self.raw.values().map(|r| r.end - r.start).sum::<usize>()
     }
+
+    /// `x @ W^T (+ b)` for the weight `name` of shape `(out, in)`.
+    pub fn linear(&self, name: &str, x: &Tensor, bias: Option<&str>) -> Result<Tensor> {
+        let y = if let Some((r, bytes)) = self.raw(name) {
+            let (n, k) = (r.shape[0], r.shape[1]);
+            let dims = x.dims().to_vec();
+            let t = x.elem_count() / k;
+            if t >= GEMM_MIN_TOKENS {
+                // Many tokens at once (the prompt): widen the matrix once and use a real GEMM.
+                let wf = kernels::decode_matrix(bytes, r.dtype, n, k);
+                let wt = Tensor::from_vec(wf, (n, k), x.device())?;
+                let y = x.to_dtype(DType::F32)?.broadcast_matmul(&wt.t()?)?;
+                return Ok(match bias {
+                    Some(b) => y.to_dtype(x.dtype())?.broadcast_add(self.get(b)?)?,
+                    None => y.to_dtype(x.dtype())?,
+                });
+            }
+            let xs: Vec<f32> = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+            let y = kernels::matmul_wt(&xs, t, k, bytes, r.dtype, n);
+            let mut out_dims = dims;
+            *out_dims.last_mut().ok_or_else(|| self.missing(name))? = n;
+            Tensor::from_vec(y, out_dims, x.device())?.to_dtype(x.dtype())?
+        } else {
+            x.broadcast_matmul(&self.get(name)?.t()?)?
+        };
+        Ok(match bias {
+            Some(b) => y.broadcast_add(self.get(b)?)?,
+            None => y,
+        })
+    }
+
+    /// Every tensor name the module holds, without its prefix.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors
+            .keys()
+            .chain(self.raw.keys())
+            .map(String::as_str)
+    }
+}
+
+/// The tensors a decoder layer of `cfg` has, without the layer prefix.
+pub fn layer_tensor_names(cfg: &Config) -> Vec<String> {
+    let mut names = vec![
+        "input_layernorm.weight".to_string(),
+        "post_attention_layernorm.weight".to_string(),
+    ];
+    for p in ["q", "k", "v", "o"] {
+        names.push(format!("self_attn.{p}_proj.weight"));
+        if cfg.attention_bias || (cfg.qkv_bias && p != "o") {
+            names.push(format!("self_attn.{p}_proj.bias"));
+        }
+    }
+    for p in ["gate", "up", "down"] {
+        names.push(format!("mlp.{p}_proj.weight"));
+        if cfg.mlp_bias {
+            names.push(format!("mlp.{p}_proj.bias"));
+        }
+    }
+    if cfg.qk_norm {
+        names.push("self_attn.q_norm.weight".to_string());
+        names.push("self_attn.k_norm.weight".to_string());
+    }
+    names
+}
+
+/// Fail when a layer file lacks a tensor the architecture needs or holds one it does not use:
+/// either means the checkpoint is not the architecture its config names.
+pub fn check_layer(w: &Weights, cfg: &Config) -> Result<()> {
+    let expected = layer_tensor_names(cfg);
+    if let Some(missing) = expected.iter().find(|n| !w.has(n)) {
+        return Err(w.missing(missing));
+    }
+    // Old Llama checkpoints carry the rotary buffer, which transformers recomputes and ignores.
+    if let Some(extra) = w
+        .names()
+        .find(|n| !expected.iter().any(|e| e == n) && !n.ends_with("rotary_emb.inv_freq"))
+    {
+        return Err(Error::Checkpoint {
+            path: w.module.clone().into(),
+            message: format!(
+                "unexpected tensor `{}{extra}` for a {} layer",
+                w.module, cfg.model_type
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn activation(x: &Tensor, act: Activation) -> Result<Tensor> {
+    Ok(match act {
+        Activation::Silu => candle_nn::ops::silu(x)?,
+        Activation::Gelu => x.gelu_erf()?,
+        Activation::GeluTanh => x.gelu()?,
+        Activation::Relu => x.relu()?,
+    })
 }
 
 /// `LlamaRMSNorm`: `w * (x / sqrt(mean(x^2) + eps))`, computed in float32.
@@ -45,14 +175,6 @@ pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
     let var = x.sqr()?.mean_keepdim(D::Minus1)?;
     let normed = x.broadcast_div(&(var + eps)?.sqrt()?)?;
     Ok(normed.to_dtype(dtype)?.broadcast_mul(w)?)
-}
-
-fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
-    let y = x.broadcast_matmul(&w.t()?)?;
-    Ok(match b {
-        Some(b) => y.broadcast_add(b)?,
-        None => y,
-    })
 }
 
 /// cos/sin tables for positions `start..start+len`, each `(len, head_dim)` like transformers.
@@ -67,7 +189,13 @@ impl Rope {
         }
     }
 
-    pub fn tables(&self, start: usize, len: usize, dtype: DType, dev: &Device) -> Result<(Tensor, Tensor)> {
+    pub fn tables(
+        &self,
+        start: usize,
+        len: usize,
+        dtype: DType,
+        dev: &Device,
+    ) -> Result<(Tensor, Tensor)> {
         let half = self.inv_freq.len();
         let mut cos = Vec::with_capacity(len * half);
         let mut sin = Vec::with_capacity(len * half);
@@ -122,7 +250,13 @@ fn repeat_kv(x: Tensor, groups: usize) -> Result<Tensor> {
 }
 
 /// The additive causal mask for `q_len` new positions after `past` cached ones.
-fn causal_mask(q_len: usize, past: usize, window: Option<usize>, dtype: DType, dev: &Device) -> Result<Tensor> {
+fn causal_mask(
+    q_len: usize,
+    past: usize,
+    window: Option<usize>,
+    dtype: DType,
+    dev: &Device,
+) -> Result<Tensor> {
     let kv_len = past + q_len;
     let mut m = vec![0f32; q_len * kv_len];
     for i in 0..q_len {
@@ -142,26 +276,46 @@ fn causal_mask(q_len: usize, past: usize, window: Option<usize>, dtype: DType, d
 pub fn decoder_layer(
     w: &Weights,
     cfg: &Config,
+    index: usize,
     x: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
     cache: &mut KvCache,
 ) -> Result<Tensor> {
     let (b, t, _) = x.dims3()?;
-    let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+    let (nh, nkv, hd) = (
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    );
     let eps = cfg.rms_norm_eps;
+    check_layer(w, cfg)?;
+    let qkv_bias = |p: &'static str| -> Option<&'static str> {
+        (cfg.attention_bias || cfg.qkv_bias).then_some(p)
+    };
+    let mlp_bias = |p: &'static str| cfg.mlp_bias.then_some(p);
 
     let h = rms_norm(x, w.get("input_layernorm.weight")?, eps)?;
-    let q = linear(&h, w.get("self_attn.q_proj.weight")?, w.opt("self_attn.q_proj.bias"))?;
-    let k = linear(&h, w.get("self_attn.k_proj.weight")?, w.opt("self_attn.k_proj.bias"))?;
-    let v = linear(&h, w.get("self_attn.v_proj.weight")?, w.opt("self_attn.v_proj.bias"))?;
+    let q = w.linear(
+        "self_attn.q_proj.weight",
+        &h,
+        qkv_bias("self_attn.q_proj.bias"),
+    )?;
+    let k = w.linear(
+        "self_attn.k_proj.weight",
+        &h,
+        qkv_bias("self_attn.k_proj.bias"),
+    )?;
+    let v = w.linear(
+        "self_attn.v_proj.weight",
+        &h,
+        qkv_bias("self_attn.v_proj.bias"),
+    )?;
     let mut q = q.reshape((b, t, nh, hd))?;
     let mut k = k.reshape((b, t, nkv, hd))?;
-    if let Some(qn) = w.opt("self_attn.q_norm.weight") {
-        q = rms_norm(&q, qn, eps)?;
-    }
-    if let Some(kn) = w.opt("self_attn.k_norm.weight") {
-        k = rms_norm(&k, kn, eps)?;
+    if cfg.qk_norm {
+        q = rms_norm(&q, w.get("self_attn.q_norm.weight")?, eps)?;
+        k = rms_norm(&k, w.get("self_attn.k_norm.weight")?, eps)?;
     }
     let q = q.transpose(1, 2)?.contiguous()?;
     let k = k.transpose(1, 2)?.contiguous()?;
@@ -176,23 +330,41 @@ pub fn decoder_layer(
 
     let scale = 1.0 / (hd as f64).sqrt();
     let scores = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
-    let mask = causal_mask(t, past, cfg.sliding_window, scores.dtype(), x.device())?;
+    let window = cfg.layer_windows.get(index).copied().flatten();
+    let mask = causal_mask(t, past, window, scores.dtype(), x.device())?;
     let scores = scores.broadcast_add(&mask)?;
-    let probs = candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(q.dtype())?;
+    let probs =
+        candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(q.dtype())?;
     let attn = probs.matmul(&v.contiguous()?)?;
     let attn = attn.transpose(1, 2)?.reshape((b, t, nh * hd))?;
-    let o = linear(&attn, w.get("self_attn.o_proj.weight")?, w.opt("self_attn.o_proj.bias"))?;
+    let o_bias = cfg.attention_bias.then_some("self_attn.o_proj.bias");
+    let o = w.linear("self_attn.o_proj.weight", &attn, o_bias)?;
     let x = (x + o)?;
 
     let h = rms_norm(&x, w.get("post_attention_layernorm.weight")?, eps)?;
-    let gate = linear(&h, w.get("mlp.gate_proj.weight")?, None)?;
-    let up = linear(&h, w.get("mlp.up_proj.weight")?, None)?;
-    let mlp = linear(&(candle_nn::ops::silu(&gate)? * up)?, w.get("mlp.down_proj.weight")?, None)?;
+    let gate = w.linear("mlp.gate_proj.weight", &h, mlp_bias("mlp.gate_proj.bias"))?;
+    let up = w.linear("mlp.up_proj.weight", &h, mlp_bias("mlp.up_proj.bias"))?;
+    let act = activation(&gate, cfg.hidden_act)?;
+    let mlp = w.linear(
+        "mlp.down_proj.weight",
+        &(act * up)?,
+        mlp_bias("mlp.down_proj.bias"),
+    )?;
     Ok((x + mlp)?)
 }
 
 /// `embed_tokens`: ids -> `(1, seq, hidden)`.
-pub fn embed(w: &Weights, ids: &[u32]) -> Result<Tensor> {
+pub fn embed(w: &Weights, ids: &[u32], dtype: DType, dev: &Device) -> Result<Tensor> {
+    if let Some((r, bytes)) = w.raw("weight") {
+        let k = r.shape[1];
+        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= r.shape[0]) {
+            return Err(Error::Index(format!(
+                "token id {bad} is out of the vocabulary"
+            )));
+        }
+        let rows = kernels::gather_rows(bytes, r.dtype, k, ids);
+        return Ok(Tensor::from_vec(rows, (1, ids.len(), k), dev)?.to_dtype(dtype)?);
+    }
     let table = w.get("weight")?;
     let idx = Tensor::new(ids, table.device())?;
     Ok(table.index_select(&idx, 0)?.unsqueeze(0)?)
@@ -200,7 +372,7 @@ pub fn embed(w: &Weights, ids: &[u32]) -> Result<Tensor> {
 
 /// `lm_head` (or the tied embedding table): hidden -> logits.
 pub fn lm_head(w: &Weights, x: &Tensor) -> Result<Tensor> {
-    linear(x, w.get("weight")?, None)
+    w.linear("weight", x, None)
 }
 
 #[cfg(test)]

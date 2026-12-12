@@ -11,12 +11,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use candle_core::{DType, Device, Tensor};
-use memmap2::Mmap;
 use safetensors::SafeTensors;
 
 use crate::config::Config;
 use crate::error::{Error, IoContext, Result};
-use crate::model::{self, KvCache, Rope, Weights};
+use crate::kernels::RawDtype;
+use crate::model::{self, KvCache, RawTensor, Rope, Weights};
 use crate::plan::LayerNames;
 use crate::sample::{GenerationConfig, Sampler};
 use crate::split::{self, layer_file};
@@ -34,7 +34,6 @@ pub struct Options {
     /// Keep up to this many bytes of decoded module weights in memory between forward passes
     /// instead of streaming them again. 0 streams everything, like AirLLM.
     pub resident_bytes: usize,
-    pub max_seq_len: usize,
 }
 
 impl Default for Options {
@@ -45,7 +44,6 @@ impl Default for Options {
             dtype: None,
             device: Device::Cpu,
             resident_bytes: 0,
-            max_seq_len: 512,
         }
     }
 }
@@ -75,7 +73,6 @@ pub struct Aeroxide {
     pub model_path: PathBuf,
     pub split_path: PathBuf,
     pub tokenizer: Option<tokenizers::Tokenizer>,
-    pub eos_token_ids: Vec<u32>,
     pub generation_config: GenerationConfig,
     pub profile: Profile,
     names: LayerNames,
@@ -86,12 +83,6 @@ pub struct Aeroxide {
     resident: HashMap<String, std::sync::Arc<Weights>>,
     resident_used: usize,
     head_file: String,
-}
-
-fn map(path: &Path) -> Result<Mmap> {
-    let f = std::fs::File::open(path).at(path)?;
-    // SAFETY: split files are written once by `split` and only read afterwards.
-    unsafe { Mmap::map(&f) }.at(path)
 }
 
 fn st_dtype(d: safetensors::Dtype) -> Result<DType> {
@@ -112,26 +103,74 @@ fn st_dtype(d: safetensors::Dtype) -> Result<DType> {
     })
 }
 
-/// Read one module's file and decode its tensors to `dtype` on `device`.
-pub fn load_module(split_path: &Path, module: &str, dtype: DType, device: &Device) -> Result<Weights> {
+/// Map one module's file. Weight matrices stay in the map when they can be read there
+/// (CPU, float32 compute); the rest is decoded to `dtype` on `device`. `populate` reads the whole
+/// file in now, on the calling thread, which is what makes prefetching overlap the disk.
+pub fn load_module(
+    split_path: &Path,
+    module: &str,
+    dtype: DType,
+    device: &Device,
+    populate: bool,
+) -> Result<Weights> {
     let path = layer_file(split_path, module);
-    let bytes = map(&path)?;
-    let st = SafeTensors::deserialize(&bytes).map_err(|e| Error::Checkpoint {
+    let file = std::fs::File::open(&path).at(&path)?;
+    // SAFETY: split files are written once by `split` and only read afterwards.
+    let map = unsafe { memmap2::Mmap::map(&file) }.at(&path)?;
+    if populate {
+        // Start reading the file from disk now, without mapping its pages: a cold layer arrives
+        // while the previous one computes, and a cached one costs nothing extra.
+        let _ = map.advise(memmap2::Advice::WillNeed);
+    }
+    let map = std::sync::Arc::new(map);
+    let bad = |e: safetensors::SafeTensorError| Error::Checkpoint {
         path: path.clone(),
         message: e.to_string(),
-    })?;
-    let mut tensors = HashMap::with_capacity(st.len());
-    for (name, view) in st.tensors() {
-        let src = st_dtype(view.dtype())?;
-        let t = Tensor::from_raw_buffer(view.data(), src, view.shape(), &Device::Cpu)?;
-        let t = if src == dtype { t } else { t.to_dtype(dtype)? };
-        let t = if device.is_cpu() { t } else { t.to_device(device)? };
+    };
+    let (header_len, meta) = SafeTensors::read_metadata(&map).map_err(bad)?;
+    let data_start = 8 + header_len;
+    let keep_raw = device.is_cpu() && dtype == DType::F32;
+    let mut tensors = HashMap::new();
+    let mut raw = HashMap::new();
+    for (name, info) in meta.tensors() {
         let short = name.strip_prefix(module).unwrap_or(&name).to_string();
+        let (s, e) = (
+            data_start + info.data_offsets.0,
+            data_start + info.data_offsets.1,
+        );
+        let raw_dtype = match info.dtype {
+            safetensors::Dtype::BF16 => Some(RawDtype::BF16),
+            safetensors::Dtype::F16 => Some(RawDtype::F16),
+            safetensors::Dtype::F32 => Some(RawDtype::F32),
+            _ => None,
+        };
+        if let (true, 2, Some(rd)) = (keep_raw, info.shape.len(), raw_dtype) {
+            raw.insert(
+                short,
+                RawTensor {
+                    dtype: rd,
+                    shape: info.shape.clone(),
+                    start: s,
+                    end: e,
+                },
+            );
+            continue;
+        }
+        let src = st_dtype(info.dtype)?;
+        let t = Tensor::from_raw_buffer(&map[s..e], src, &info.shape, &Device::Cpu)?;
+        let t = if src == dtype { t } else { t.to_dtype(dtype)? };
+        let t = if device.is_cpu() {
+            t
+        } else {
+            t.to_device(device)?
+        };
         tensors.insert(short, t);
     }
     Ok(Weights {
         module: module.to_string(),
         tensors,
+        map: (!raw.is_empty()).then_some(map),
+        raw,
     })
 }
 
@@ -146,10 +185,19 @@ impl Aeroxide {
             opts.layer_shards_saving_path.as_deref(),
             &names,
         )?;
-        let head_file = if report.layers.iter().any(|l| l == "lm_head.") {
-            "lm_head.".to_string()
+        let head_file = if config.tie_word_embeddings {
+            format!("{}.", names.embed)
+        } else if report
+            .layers
+            .iter()
+            .any(|l| *l == format!("{}.", names.lm_head))
+        {
+            format!("{}.", names.lm_head)
         } else {
-            "model.embed_tokens.".to_string()
+            return Err(Error::Checkpoint {
+                path: model_path.clone(),
+                message: "the config does not tie the embeddings, and there is no lm_head".into(),
+            });
         };
         let tokenizer = tokenizers::Tokenizer::from_file(model_path.join("tokenizer.json")).ok();
         let dtype = opts.dtype.unwrap_or(if opts.device.is_cpu() {
@@ -161,15 +209,15 @@ impl Aeroxide {
                 _ => DType::BF16,
             }
         });
-        let eos_token_ids = read_eos(&model_path);
-        let generation_config = GenerationConfig::from_dir(&model_path);
+        let generation_config = GenerationConfig::from_dir(&model_path)?;
         Ok(Self {
             rope: Rope::new(&config),
-            caches: (0..config.num_hidden_layers).map(|_| KvCache::default()).collect(),
+            caches: (0..config.num_hidden_layers)
+                .map(|_| KvCache::default())
+                .collect(),
             split_path: report.saving_path,
             model_path,
             tokenizer,
-            eos_token_ids,
             generation_config,
             profile: Profile::default(),
             names,
@@ -205,17 +253,19 @@ impl Aeroxide {
 
     /// Run `ids` after the cached positions; returns float32 logits `(ids.len(), vocab)`.
     pub fn forward(&mut self, ids: &[u32]) -> Result<Tensor> {
+        self.forward_inner(ids, false)
+    }
+
+    /// Like `forward`, but computes the logits of the last position only: `(1, vocab)`.
+    pub fn forward_last(&mut self, ids: &[u32]) -> Result<Tensor> {
+        self.forward_inner(ids, true)
+    }
+
+    fn forward_inner(&mut self, ids: &[u32], last_only: bool) -> Result<Tensor> {
         if ids.is_empty() {
             return Err(Error::Value("forward needs at least one token".into()));
         }
         let start = self.cached_len();
-        if start + ids.len() > self.opts.max_seq_len {
-            return Err(Error::Value(format!(
-                "sequence of {} tokens is longer than max_seq_len {}",
-                start + ids.len(),
-                self.opts.max_seq_len
-            )));
-        }
         let modules: Vec<Module> = std::iter::once(Module::Embed)
             .chain((0..self.config.num_hidden_layers).map(Module::Layer))
             .chain([Module::Norm, Module::Head])
@@ -226,11 +276,15 @@ impl Aeroxide {
             .filter(|f| !self.resident.contains_key(*f))
             .cloned()
             .collect();
-        let (cos, sin) = self.rope.tables(start, ids.len(), self.dtype, &self.opts.device)?;
+        let (cos, sin) = self
+            .rope
+            .tables(start, ids.len(), self.dtype, &self.opts.device)?;
 
         let split_path = self.split_path.clone();
         let (dtype, device) = (self.dtype, self.opts.device.clone());
         let prefetch = self.opts.prefetching;
+        let embed_file = self.module_file(&Module::Embed);
+        let embed_is_head = self.head_file == embed_file;
         let result = std::thread::scope(|scope| -> Result<Tensor> {
             let (tx, rx) = mpsc::sync_channel::<Result<(Weights, Duration)>>(0);
             if prefetch {
@@ -240,7 +294,9 @@ impl Aeroxide {
                 scope.spawn(move || {
                     for f in &to_load {
                         let t = Instant::now();
-                        let w = load_module(&split_path, f, dtype, &device).map(|w| (w, t.elapsed()));
+                        let populate = *f != embed_file || embed_is_head;
+                        let w = load_module(&split_path, f, dtype, &device, populate)
+                            .map(|w| (w, t.elapsed()));
                         let failed = w.is_err();
                         if tx.send(w).is_err() || failed {
                             break;
@@ -265,7 +321,7 @@ impl Aeroxide {
                     std::sync::Arc::new(w)
                 } else {
                     let t = Instant::now();
-                    let w = load_module(&split_path, f, dtype, &device)?;
+                    let w = load_module(&split_path, f, dtype, &device, false)?;
                     let d = t.elapsed();
                     self.profile.load += d;
                     self.profile.wait += d;
@@ -275,24 +331,45 @@ impl Aeroxide {
 
                 let t = Instant::now();
                 let next = match m {
-                    Module::Embed => model::embed(&w, ids)?,
+                    Module::Embed => model::embed(&w, ids, self.dtype, &self.opts.device)?,
                     Module::Layer(i) => {
-                        let h = x.as_ref().ok_or_else(|| Error::Value("no hidden state".into()))?;
-                        model::decoder_layer(&w, &self.config, h, &cos, &sin, &mut self.caches[*i])?
+                        let h = x
+                            .as_ref()
+                            .ok_or_else(|| Error::Value("no hidden state".into()))?;
+                        model::decoder_layer(
+                            &w,
+                            &self.config,
+                            *i,
+                            h,
+                            &cos,
+                            &sin,
+                            &mut self.caches[*i],
+                        )?
                     }
                     Module::Norm => {
-                        let h = x.as_ref().ok_or_else(|| Error::Value("no hidden state".into()))?;
+                        let h = x
+                            .as_ref()
+                            .ok_or_else(|| Error::Value("no hidden state".into()))?;
                         model::rms_norm(h, w.get("weight")?, self.config.rms_norm_eps)?
                     }
                     Module::Head => {
-                        let h = x.as_ref().ok_or_else(|| Error::Value("no hidden state".into()))?;
-                        model::lm_head(&w, h)?
+                        let h = x
+                            .as_ref()
+                            .ok_or_else(|| Error::Value("no hidden state".into()))?;
+                        let t = h.dim(1)?;
+                        if last_only && t > 1 {
+                            model::lm_head(&w, &h.narrow(1, t - 1, 1)?)?
+                        } else {
+                            model::lm_head(&w, h)?
+                        }
                     }
                 };
                 self.profile.compute += t.elapsed();
                 x = Some(next);
 
-                if !self.resident.contains_key(f) && self.resident_used + w.bytes() <= self.opts.resident_bytes {
+                if !self.resident.contains_key(f)
+                    && self.resident_used + w.bytes() <= self.opts.resident_bytes
+                {
                     self.resident_used += w.bytes();
                     self.resident.insert(f.clone(), w);
                 }
@@ -306,10 +383,12 @@ impl Aeroxide {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let tok = self
-            .tokenizer
-            .as_ref()
-            .ok_or_else(|| Error::Tokenizer(format!("no tokenizer.json in {}", self.model_path.display())))?;
+        let tok = self.tokenizer.as_ref().ok_or_else(|| {
+            Error::Tokenizer(format!(
+                "no tokenizer.json in {}",
+                self.model_path.display()
+            ))
+        })?;
         Ok(tok
             .encode(text, true)
             .map_err(|e| Error::Tokenizer(e.to_string()))?
@@ -322,7 +401,8 @@ impl Aeroxide {
             .tokenizer
             .as_ref()
             .ok_or_else(|| Error::Tokenizer("no tokenizer".into()))?;
-        tok.decode(ids, true).map_err(|e| Error::Tokenizer(e.to_string()))
+        tok.decode(ids, true)
+            .map_err(|e| Error::Tokenizer(e.to_string()))
     }
 
     /// The sampling settings `generate` uses: the model's `generation_config.json` with the
@@ -344,6 +424,9 @@ impl Aeroxide {
         if let Some(v) = opts.repetition_penalty {
             g.repetition_penalty = v;
         }
+        if let Some(v) = opts.max_new_tokens {
+            g.max_new_tokens = Some(v);
+        }
         g
     }
 
@@ -355,68 +438,36 @@ impl Aeroxide {
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
         self.reset();
-        let mut sampler = Sampler::new(self.generation_config(opts), opts.seed);
+        let cfg = self.generation_config(opts);
+        let limit = cfg.new_tokens(prompt.len());
+        let eos = cfg.eos_token_ids.clone();
+        let mut sampler = Sampler::new(cfg, prompt.len(), opts.seed)?;
         let mut context = prompt.to_vec();
         let mut out = Vec::new();
-        let mut logits = self.forward(prompt)?;
-        while out.len() < opts.max_new_tokens {
+        let mut logits = self.forward_last(prompt)?;
+        loop {
             let mut last = logits.get(logits.dim(0)? - 1)?.to_vec1::<f32>()?;
             let next = sampler.sample(&mut last, &context);
             out.push(next);
             context.push(next);
             on_token(next);
-            if self.eos_token_ids.contains(&next) || out.len() == opts.max_new_tokens {
+            if eos.contains(&next) || out.len() >= limit {
                 break;
             }
-            logits = self.forward(&[next])?;
+            logits = self.forward_last(&[next])?;
         }
         Ok(out)
     }
 }
 
 /// How to pick tokens. `None` takes the value from the model's `generation_config.json`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GenerateOptions {
-    pub max_new_tokens: usize,
+    pub max_new_tokens: Option<usize>,
     pub do_sample: Option<bool>,
     pub temperature: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub seed: u64,
-}
-
-impl Default for GenerateOptions {
-    fn default() -> Self {
-        Self {
-            max_new_tokens: 20,
-            do_sample: None,
-            temperature: None,
-            top_k: None,
-            top_p: None,
-            repetition_penalty: None,
-            seed: 0,
-        }
-    }
-}
-
-fn read_eos(model_path: &Path) -> Vec<u32> {
-    let ids = |v: &serde_json::Value| -> Vec<u32> {
-        match v.get("eos_token_id") {
-            Some(serde_json::Value::Number(n)) => n.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
-            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|n| n.as_u64().map(|n| n as u32)).collect(),
-            _ => Vec::new(),
-        }
-    };
-    for file in ["generation_config.json", "config.json"] {
-        if let Ok(text) = std::fs::read(model_path.join(file))
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
-        {
-            let found = ids(&v);
-            if !found.is_empty() {
-                return found;
-            }
-        }
-    }
-    Vec::new()
 }
